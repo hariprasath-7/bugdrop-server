@@ -1,0 +1,206 @@
+import { Hono } from 'hono';
+import { getConnInfo } from '@hono/node-server/conninfo';
+import type { ConfigStore, RateLimiter } from '../types/index.js';
+import { isOriginAllowed } from '../security/origin.js';
+import { InMemoryRateLimiter } from '../security/rateLimit.js';
+import { verifyTurnstileToken } from '../security/turnstile.js';
+import { parseReportRequest, ValidationError } from '../services/validation.js';
+import type { ReportService } from '../services/reportService.js';
+
+export const SERVER_VERSION = '0.1.0';
+
+export interface CreateAppOptions {
+  configStore: ConfigStore;
+  reportService: ReportService;
+  rateLimiter?: RateLimiter;
+  defaultRateLimit?: {
+    windowMs: number;
+    perIp: number;
+    perProject: number;
+  };
+  defaultTurnstileSecretKey?: string | null;
+  verifyTurnstile?: typeof verifyTurnstileToken;
+  logger?: (entry: Record<string, unknown>) => void;
+}
+
+function defaultLogger(entry: Record<string, unknown>): void {
+  console.log(JSON.stringify({ ts: new Date().toISOString(), service: 'bugdrop-server', ...entry }));
+}
+
+function getClientIp(request: Request, c: unknown): string {
+  const forwarded = request.headers.get('x-forwarded-for');
+  if (forwarded) {
+    const first = forwarded.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = request.headers.get('x-real-ip')?.trim();
+  if (realIp) return realIp;
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const info = getConnInfo(c as any);
+    if (info?.remote?.address) return info.remote.address;
+  } catch {
+    // Non-Node runtimes (or test requests) may not provide connInfo.
+  }
+
+  return 'unknown';
+}
+
+export function createApp(options: CreateAppOptions): Hono {
+  const app = new Hono();
+  const startedAtMs = Date.now();
+  const rateLimiter = options.rateLimiter ?? new InMemoryRateLimiter();
+  const defaultLimit = options.defaultRateLimit ?? {
+    windowMs: 60_000,
+    perIp: 10,
+    perProject: 60,
+  };
+  const verifyTurnstileFn = options.verifyTurnstile ?? verifyTurnstileToken;
+  const log = options.logger ?? defaultLogger;
+
+  app.get('/health', (c) =>
+    c.json({
+      status: 'ok',
+      version: SERVER_VERSION,
+      uptimeSeconds: Math.floor((Date.now() - startedAtMs) / 1000),
+    }),
+  );
+
+  app.options('/v1/reports', (c) => {
+    const origin = c.req.header('origin');
+    const headers: Record<string, string> = {
+      'Access-Control-Allow-Methods': 'POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-BugDrop-Project',
+      'Access-Control-Max-Age': '86400',
+      Vary: 'Origin',
+    };
+    if (origin) {
+      headers['Access-Control-Allow-Origin'] = origin;
+    }
+    return c.body(null, 204, headers);
+  });
+
+  app.post('/v1/reports', async (c) => {
+    const requestStarted = Date.now();
+    const origin = c.req.header('origin');
+    const setCors = (allowedOrigin?: string) => {
+      if (allowedOrigin) {
+        c.header('Access-Control-Allow-Origin', allowedOrigin);
+        c.header('Vary', 'Origin');
+      }
+    };
+
+    let report;
+    try {
+      report = await parseReportRequest(c.req.raw);
+    } catch (err) {
+      if (err instanceof ValidationError) {
+        setCors(origin);
+        log({ event: 'report_rejected', reason: 'validation', status: err.status });
+        return c.json({ error: err.message, details: err.details }, err.status);
+      }
+      throw err;
+    }
+
+    const project = await options.configStore.getProject(report.projectKey);
+    if (!project) {
+      setCors(origin);
+      log({ event: 'report_rejected', reason: 'unknown_project', status: 404 });
+      return c.json({ error: `Unknown projectKey "${report.projectKey}"` }, 404);
+    }
+
+    if (project.requireOrigin && !origin) {
+      log({ event: 'report_rejected', reason: 'missing_origin', status: 403 });
+      return c.json({ error: 'Origin header is required for this project' }, 403);
+    }
+
+    if (origin && !isOriginAllowed(origin, project.allowedOrigins)) {
+      log({ event: 'report_rejected', reason: 'disallowed_origin', status: 403 });
+      return c.json({ error: 'Origin is not allowed for this project' }, 403);
+    }
+
+    setCors(origin);
+
+    // Honeypot check: silently accept bots without creating GitHub issues.
+    if (report.honeypot && report.honeypot.trim().length > 0) {
+      log({ event: 'report_honeypot', status: 201 });
+      return c.json({ id: `bd-${Math.random().toString(16).slice(2, 10)}`, status: 'created' }, 201);
+    }
+
+    const windowMs = project.rateLimit?.windowMs ?? defaultLimit.windowMs;
+    const perIp = project.rateLimit?.perIp ?? defaultLimit.perIp;
+    const perProject = project.rateLimit?.perProject ?? defaultLimit.perProject;
+    const clientIp = getClientIp(c.req.raw, c);
+
+    const ipCheck = await rateLimiter.check(`ip:${report.projectKey}:${clientIp}`, perIp, windowMs);
+    if (!ipCheck.allowed) {
+      c.header('Retry-After', String(Math.max(1, Math.ceil((ipCheck.resetAt - Date.now()) / 1000))));
+      log({ event: 'report_rate_limited', scope: 'ip', status: 429 });
+      return c.json({ error: 'Too many requests from this IP. Please try again later.' }, 429);
+    }
+
+    const projectCheck = await rateLimiter.check(`proj:${report.projectKey}`, perProject, windowMs);
+    if (!projectCheck.allowed) {
+      c.header(
+        'Retry-After',
+        String(Math.max(1, Math.ceil((projectCheck.resetAt - Date.now()) / 1000))),
+      );
+      log({ event: 'report_rate_limited', scope: 'project', status: 429 });
+      return c.json({ error: 'Project rate limit exceeded. Please try again later.' }, 429);
+    }
+
+    if (project.turnstile?.enabled) {
+      const secretEnvName = project.turnstile.secretEnv;
+      const secretKey =
+        (secretEnvName ? process.env[secretEnvName] : undefined) ??
+        options.defaultTurnstileSecretKey;
+      if (!secretKey) {
+        log({ event: 'report_error', reason: 'turnstile_misconfigured', status: 500 });
+        return c.json({ error: 'Turnstile is enabled but secret key is not configured' }, 500);
+      }
+      const turnstileResult = await verifyTurnstileFn({
+        token: report.turnstileToken,
+        secretKey,
+        remoteIp: clientIp === 'unknown' ? undefined : clientIp,
+      });
+      if (!turnstileResult.success) {
+        log({ event: 'report_rejected', reason: 'turnstile_failed', status: 403 });
+        return c.json({ error: 'Captcha verification failed' }, 403);
+      }
+    }
+
+    try {
+      const result = await options.reportService.submitReport(report, project);
+      log({
+        event: 'report_created',
+        reportId: result.id,
+        category: report.category,
+        severity: report.severity,
+        screenshots: report.screenshots.length,
+        durationMs: Date.now() - requestStarted,
+        status: 201,
+      });
+      return c.json(result, 201);
+    } catch (err) {
+      log({
+        event: 'report_error',
+        reason: 'github_submit_failed',
+        message: err instanceof Error ? err.message : 'unknown',
+        status: 502,
+      });
+      return c.json({ error: 'Failed to create GitHub issue' }, 502);
+    }
+  });
+
+  app.onError((err, c) => {
+    log({
+      event: 'unhandled_error',
+      message: err instanceof Error ? err.message : 'unknown',
+      status: 500,
+    });
+    return c.json({ error: 'Internal server error' }, 500);
+  });
+
+  return app;
+}

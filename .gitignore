@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.env.local
+bugdrop.config.json
+*.pem
+*.log
+coverage/
