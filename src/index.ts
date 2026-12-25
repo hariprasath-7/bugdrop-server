@@ -8,8 +8,10 @@ import { ReportService } from './services/reportService.js';
 import { createApp, SERVER_VERSION } from './api/app.js';
 import type { ConfigStore } from './types/index.js';
 
-const env = loadServerEnvSync();
-const credentialsConfigured = Boolean(env.githubAppId && env.githubAppPrivateKey);
+export { SERVER_VERSION };
+
+export const serverEnv = loadServerEnvSync();
+export const credentialsConfigured = Boolean(serverEnv.githubAppId && serverEnv.githubAppPrivateKey);
 
 if (!credentialsConfigured) {
   console.warn(
@@ -24,12 +26,14 @@ if (!credentialsConfigured) {
 }
 
 let configStore: ConfigStore;
-let configError: string | null = null;
-const configSource = env.configJson ? 'env:BUGDROP_CONFIG_JSON' : 'file:BUGDROP_CONFIG_PATH';
+export let configError: string | null = null;
+export const configSource = serverEnv.configJson
+  ? 'env:BUGDROP_CONFIG_JSON'
+  : 'file:BUGDROP_CONFIG_PATH';
 
-if (env.configJson) {
+if (serverEnv.configJson) {
   try {
-    configStore = parseConfigJson(env.configJson);
+    configStore = parseConfigJson(serverEnv.configJson);
   } catch (err) {
     configError = err instanceof Error ? err.message : 'Invalid BUGDROP_CONFIG_JSON';
     console.error(
@@ -51,14 +55,14 @@ if (env.configJson) {
     };
   }
 } else {
-  configStore = new JsonFileConfigStore(env.configPath);
+  configStore = new JsonFileConfigStore(serverEnv.configPath);
 }
 
 const github = new GitHubClient();
 const tokenProvider = new GitHubAppTokenProvider({
-  appId: env.githubAppId ?? '',
-  privateKey: env.githubAppPrivateKey ?? '',
-  defaultInstallationId: env.githubAppInstallationId,
+  appId: serverEnv.githubAppId ?? '',
+  privateKey: serverEnv.githubAppPrivateKey ?? '',
+  defaultInstallationId: serverEnv.githubAppInstallationId,
 });
 
 const reportService = new ReportService({
@@ -74,11 +78,11 @@ const app = createApp({
   configStore,
   reportService,
   defaultRateLimit: {
-    windowMs: env.rateLimitWindowMs,
-    perIp: env.rateLimitPerIp,
-    perProject: env.rateLimitPerProject,
+    windowMs: serverEnv.rateLimitWindowMs,
+    perIp: serverEnv.rateLimitPerIp,
+    perProject: serverEnv.rateLimitPerProject,
   },
-  defaultTurnstileSecretKey: env.turnstileSecretKey,
+  defaultTurnstileSecretKey: serverEnv.turnstileSecretKey,
   getHealthDetails: () => ({
     credentialsConfigured,
     configSource,
@@ -86,61 +90,4 @@ const app = createApp({
   }),
 });
 
-// Export the Hono app directly so Vercel's zero-config Hono runtime can serve it.
 export default app;
-
-// Only start the standalone HTTP server when not running on Vercel.
-if (!process.env.VERCEL) {
-  void import('@hono/node-server').then(({ serve }) => {
-    const server = serve(
-      {
-        fetch: app.fetch,
-        port: env.port,
-        hostname: env.host,
-      },
-      (info) => {
-        console.log(
-          JSON.stringify({
-            ts: new Date().toISOString(),
-            service: 'bugdrop-server',
-            event: 'server_started',
-            version: SERVER_VERSION,
-            address: info.address,
-            port: info.port,
-            configSource,
-            configValid: configError === null,
-          }),
-        );
-      },
-    );
-
-    const shutdown = (signal: string) => {
-      console.log(
-        JSON.stringify({
-          ts: new Date().toISOString(),
-          service: 'bugdrop-server',
-          event: 'server_stopping',
-          signal,
-        }),
-      );
-      server.close((err) => {
-        if (err) {
-          console.error(
-            JSON.stringify({
-              ts: new Date().toISOString(),
-              service: 'bugdrop-server',
-              event: 'shutdown_error',
-              message: err.message,
-            }),
-          );
-          process.exit(1);
-        }
-        process.exit(0);
-      });
-      setTimeout(() => process.exit(1), 10_000).unref();
-    };
-
-    process.on('SIGTERM', () => shutdown('SIGTERM'));
-    process.on('SIGINT', () => shutdown('SIGINT'));
-  });
-}
