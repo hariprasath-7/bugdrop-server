@@ -2,7 +2,9 @@ import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import dotenv from 'dotenv';
 
-dotenv.config();
+if (!process.env.VERCEL) {
+  dotenv.config();
+}
 
 export interface ServerEnv {
   port: number;

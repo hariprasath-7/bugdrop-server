@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import { getConnInfo } from '@hono/node-server/conninfo';
 import type { ConfigStore, RateLimiter } from '../types/index.js';
 import { isOriginAllowed } from '../security/origin.js';
 import { InMemoryRateLimiter } from '../security/rateLimit.js';
@@ -21,13 +20,14 @@ export interface CreateAppOptions {
   defaultTurnstileSecretKey?: string | null;
   verifyTurnstile?: typeof verifyTurnstileToken;
   logger?: (entry: Record<string, unknown>) => void;
+  getHealthDetails?: () => Record<string, unknown>;
 }
 
 function defaultLogger(entry: Record<string, unknown>): void {
   console.log(JSON.stringify({ ts: new Date().toISOString(), service: 'bugdrop-server', ...entry }));
 }
 
-function getClientIp(request: Request, c: unknown): string {
+function getClientIp(request: Request): string {
   const forwarded = request.headers.get('x-forwarded-for');
   if (forwarded) {
     const first = forwarded.split(',')[0]?.trim();
@@ -35,14 +35,6 @@ function getClientIp(request: Request, c: unknown): string {
   }
   const realIp = request.headers.get('x-real-ip')?.trim();
   if (realIp) return realIp;
-
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const info = getConnInfo(c as any);
-    if (info?.remote?.address) return info.remote.address;
-  } catch {
-    // Non-Node runtimes (or test requests) may not provide connInfo.
-  }
 
   return 'unknown';
 }
@@ -59,11 +51,21 @@ export function createApp(options: CreateAppOptions): Hono {
   const verifyTurnstileFn = options.verifyTurnstile ?? verifyTurnstileToken;
   const log = options.logger ?? defaultLogger;
 
+  app.get('/', (c) =>
+    c.json({
+      service: 'bugdrop-server',
+      status: 'ok',
+      version: SERVER_VERSION,
+      endpoints: { health: 'GET /health', reports: 'POST /v1/reports' },
+    }),
+  );
+
   app.get('/health', (c) =>
     c.json({
       status: 'ok',
       version: SERVER_VERSION,
       uptimeSeconds: Math.floor((Date.now() - startedAtMs) / 1000),
+      ...(options.getHealthDetails ? options.getHealthDetails() : {}),
     }),
   );
 
@@ -103,7 +105,19 @@ export function createApp(options: CreateAppOptions): Hono {
       throw err;
     }
 
-    const project = await options.configStore.getProject(report.projectKey);
+    let project;
+    try {
+      project = await options.configStore.getProject(report.projectKey);
+    } catch (err) {
+      log({
+        event: 'report_error',
+        reason: 'config_load_failed',
+        message: err instanceof Error ? err.message : 'unknown',
+        status: 500,
+      });
+      return c.json({ error: 'Server configuration error' }, 500);
+    }
+
     if (!project) {
       setCors(origin);
       log({ event: 'report_rejected', reason: 'unknown_project', status: 404 });
@@ -131,7 +145,7 @@ export function createApp(options: CreateAppOptions): Hono {
     const windowMs = project.rateLimit?.windowMs ?? defaultLimit.windowMs;
     const perIp = project.rateLimit?.perIp ?? defaultLimit.perIp;
     const perProject = project.rateLimit?.perProject ?? defaultLimit.perProject;
-    const clientIp = getClientIp(c.req.raw, c);
+    const clientIp = getClientIp(c.req.raw);
 
     const ipCheck = await rateLimiter.check(`ip:${report.projectKey}:${clientIp}`, perIp, windowMs);
     if (!ipCheck.allowed) {
