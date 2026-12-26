@@ -50,7 +50,12 @@ export function loadServerEnvSync(): ServerEnv {
     host: process.env.HOST?.trim() || '0.0.0.0',
     configPath: resolve(process.env.BUGDROP_CONFIG_PATH?.trim() || './bugdrop.config.json'),
     configJson: process.env.BUGDROP_CONFIG_JSON?.trim() || null,
-    databaseUrl: process.env.DATABASE_URL?.trim() || null,
+    databaseUrl:
+      process.env.DATABASE_URL?.trim() ||
+      process.env.POSTGRES_URL?.trim() ||
+      process.env.POSTGRES_PRISMA_URL?.trim() ||
+      process.env.POSTGRES_URL_NON_POOLING?.trim() ||
+      null,
     adminApiKey: process.env.ADMIN_API_KEY?.trim() || null,
     githubAppId: process.env.GITHUB_APP_ID?.trim() || null,
     githubAppPrivateKey,
