@@ -9,12 +9,26 @@ import type { GitHubTokenProvider } from '../github/auth.js';
 import type { GitHubClient } from '../github/client.js';
 import { formatIssueBody, formatIssueTitle } from './markdown.js';
 
+export interface CreatedReportEvent {
+  id: string;
+  projectKey: string;
+  title: string;
+  category: ValidatedReport['category'];
+  severity: ValidatedReport['severity'];
+  issueNumber: number;
+  screenshotCount: number;
+  pageUrl: string;
+  reporterName: string | null;
+  reporterEmail: string | null;
+}
+
 export class ReportService {
   constructor(
     private readonly options: {
       tokenProvider: GitHubTokenProvider;
       github: GitHubClient;
       storageAdapters: Record<string, StorageAdapter>;
+      onReportCreated?: (event: CreatedReportEvent) => Promise<void>;
     },
   ) {}
 
@@ -68,6 +82,33 @@ export class ReportService {
       labels: safeLabels,
       token,
     });
+
+    if (this.options.onReportCreated) {
+      try {
+        await this.options.onReportCreated({
+          id: reportId,
+          projectKey: report.projectKey,
+          title: report.title,
+          category: report.category,
+          severity: report.severity,
+          issueNumber: issue.number,
+          screenshotCount: report.screenshots.length,
+          pageUrl: report.environment.url,
+          reporterName: report.reporter?.name ?? null,
+          reporterEmail: report.reporter?.email ?? null,
+        });
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            service: 'bugdrop-server',
+            event: 'report_log_error',
+            reportId,
+            message: err instanceof Error ? err.message : 'unknown',
+          }),
+        );
+      }
+    }
 
     const response: CreateReportResponse = {
       id: reportId,

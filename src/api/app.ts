@@ -21,6 +21,7 @@ export interface CreateAppOptions {
   verifyTurnstile?: typeof verifyTurnstileToken;
   logger?: (entry: Record<string, unknown>) => void;
   getHealthDetails?: () => Record<string, unknown>;
+  adminRouter?: Hono;
 }
 
 function defaultLogger(entry: Record<string, unknown>): void {
@@ -50,6 +51,10 @@ export function createApp(options: CreateAppOptions): Hono {
   };
   const verifyTurnstileFn = options.verifyTurnstile ?? verifyTurnstileToken;
   const log = options.logger ?? defaultLogger;
+
+  if (options.adminRouter) {
+    app.route('/v1/admin', options.adminRouter);
+  }
 
   app.get('/', (c) =>
     c.json({

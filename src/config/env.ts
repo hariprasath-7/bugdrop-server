@@ -11,6 +11,8 @@ export interface ServerEnv {
   host: string;
   configPath: string;
   configJson: string | null;
+  databaseUrl: string | null;
+  adminApiKey: string | null;
   githubAppId: string | null;
   githubAppPrivateKey: string | null;
   githubAppInstallationId: number | null;
@@ -48,6 +50,8 @@ export function loadServerEnvSync(): ServerEnv {
     host: process.env.HOST?.trim() || '0.0.0.0',
     configPath: resolve(process.env.BUGDROP_CONFIG_PATH?.trim() || './bugdrop.config.json'),
     configJson: process.env.BUGDROP_CONFIG_JSON?.trim() || null,
+    databaseUrl: process.env.DATABASE_URL?.trim() || null,
+    adminApiKey: process.env.ADMIN_API_KEY?.trim() || null,
     githubAppId: process.env.GITHUB_APP_ID?.trim() || null,
     githubAppPrivateKey,
     githubAppInstallationId:

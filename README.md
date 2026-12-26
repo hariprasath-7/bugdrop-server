@@ -60,6 +60,25 @@ Fill in `GITHUB_APP_ID` (numeric App ID from **General**), `GITHUB_APP_PRIVATE_K
 > - Request payload limit on Vercel Functions is **4.5 MB** (1–2 compressed BugDrop screenshots fit comfortably).
 > - In-memory rate limiting runs per warm function instance; enable Cloudflare Turnstile (`turnstile.enabled: true`) or swap in a shared store (e.g. Upstash Redis) for strict global rate limiting.
 
+## Dynamic Project Registry (Supabase / Postgres)
+
+To add/edit websites without editing `BUGDROP_CONFIG_JSON` or redeploying:
+
+1. Run [`migrations/001_init.sql`](./migrations/001_init.sql) once in your Supabase SQL Editor (or any PostgreSQL 14+ database).
+2. Set these env vars in Vercel (or `.env`):
+   - `DATABASE_URL`: your Supabase Postgres pooler connection string.
+   - `ADMIN_API_KEY`: a strong random secret Bearer token used by `bugdrop-dashboard` / admin scripts.
+3. Keep `BUGDROP_CONFIG_JSON` during migration — `CompositeConfigStore` checks Postgres first and falls back to JSON config automatically.
+
+Admin endpoints (require `Authorization: Bearer <ADMIN_API_KEY>`):
+- `POST /v1/admin/users/sync`
+- `GET /v1/admin/projects` *(optional `?ownerUserId=<uuid>`)*
+- `POST /v1/admin/projects`
+- `GET /v1/admin/projects/:projectKey`
+- `PATCH /v1/admin/projects/:projectKey`
+- `DELETE /v1/admin/projects/:projectKey`
+- `GET /v1/admin/projects/:projectKey/reports`
+
 ## Development
 
 ```bash
