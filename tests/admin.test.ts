@@ -170,6 +170,34 @@ describe('CompositeConfigStore', () => {
     expect((await composite.getProject('legacy'))?.owner).toBe('env-org');
     expect(await composite.listProjectKeys()).toEqual(['legacy', 'shared']);
   });
+
+  it('falls back to JSON store when primary throws an error', async () => {
+    const failingPrimary = {
+      async getProject() {
+        throw new Error('SSL connection failed');
+      },
+      async listProjectKeys() {
+        throw new Error('SSL connection failed');
+      },
+    };
+    const fallback = new InMemoryConfigStore({
+      projects: {
+        demo: {
+          owner: 'env-org',
+          repo: 'demo-repo',
+          allowedOrigins: ['https://demo.example.com'],
+          requireOrigin: false,
+          assetsBranch: 'bugdrop-assets',
+          storage: 'github-branch',
+          exposeIssueUrl: false,
+          exposeIssueNumber: false,
+          labels: { base: ['bugdrop'], autoCreate: true },
+        },
+      },
+    });
+    const composite = new CompositeConfigStore(failingPrimary, fallback);
+    expect((await composite.getProject('demo'))?.repo).toBe('demo-repo');
+  });
 });
 
 describe('/v1/admin routes', () => {

@@ -114,6 +114,7 @@ export function createApp(options: CreateAppOptions): Hono {
     try {
       project = await options.configStore.getProject(report.projectKey);
     } catch (err) {
+      setCors(origin);
       log({
         event: 'report_error',
         reason: 'config_load_failed',
@@ -213,6 +214,11 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   app.onError((err, c) => {
+    const origin = c.req.header('origin');
+    if (origin) {
+      c.header('Access-Control-Allow-Origin', origin);
+      c.header('Vary', 'Origin');
+    }
     log({
       event: 'unhandled_error',
       message: err instanceof Error ? err.message : 'unknown',
