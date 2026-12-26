@@ -6,6 +6,7 @@ export interface GitHubIssueResult {
 export interface GitHubClientOptions {
   apiBaseUrl?: string;
   fetchImpl?: typeof fetch;
+  cacheTtlMs?: number;
 }
 
 const DEFAULT_LABEL_COLORS: Record<string, string> = {
@@ -21,13 +22,27 @@ const DEFAULT_LABEL_COLORS: Record<string, string> = {
   'severity: critical': 'b60205',
 };
 
+interface CachedLabels {
+  names: Set<string>;
+  expiresAtMs: number;
+}
+
+interface CachedBranchRef {
+  sha: string | null; // null means branch confirmed missing (not cached long)
+  expiresAtMs: number;
+}
+
 export class GitHubClient {
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly cacheTtlMs: number;
+  private readonly labelsCache = new Map<string, CachedLabels>();
+  private readonly branchRefCache = new Map<string, CachedBranchRef>();
 
   constructor(options: GitHubClientOptions = {}) {
     this.apiBaseUrl = (options.apiBaseUrl ?? 'https://api.github.com').replace(/\/+$/, '');
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.cacheTtlMs = options.cacheTtlMs ?? 10 * 60 * 1000; // 10 min
   }
 
   private headers(token: string): Record<string, string> {
@@ -40,56 +55,105 @@ export class GitHubClient {
     };
   }
 
-  async branchExists(params: {
+  private repoKey(owner: string, repo: string): string {
+    return `${owner}/${repo}`.toLowerCase();
+  }
+
+  private branchKey(owner: string, repo: string, branch: string): string {
+    return `${owner}/${repo}#${branch}`.toLowerCase();
+  }
+
+  async getBranchHeadSha(params: {
     owner: string;
     repo: string;
     branch: string;
     token: string;
-  }): Promise<boolean> {
+    bypassCache?: boolean;
+  }): Promise<string | null> {
+    const key = this.branchKey(params.owner, params.repo, params.branch);
+    if (!params.bypassCache) {
+      const cached = this.branchRefCache.get(key);
+      if (cached && cached.expiresAtMs > Date.now()) {
+        return cached.sha;
+      }
+    }
+
     const res = await this.fetchImpl(
       `${this.apiBaseUrl}/repos/${params.owner}/${params.repo}/git/ref/heads/${encodeURIComponent(params.branch)}`,
       { headers: this.headers(params.token) },
     );
-    if (res.status === 404) return false;
+    if (res.status === 404) {
+      return null;
+    }
     if (!res.ok) {
       const text = await res.text();
       throw new Error(`Failed checking branch "${params.branch}" (${res.status}): ${text}`);
     }
-    return true;
+    const data = (await res.json()) as { object?: { sha?: string } };
+    const sha = data.object?.sha ?? null;
+    if (sha) {
+      this.branchRefCache.set(key, { sha, expiresAtMs: Date.now() + this.cacheTtlMs });
+    }
+    return sha;
   }
 
   /**
-   * Creates an orphan branch containing a single initial file so screenshot assets
-   * stay completely separated from code history.
+   * Commits 1–N files in a single atomic commit on `branch`.
+   * Creates an orphan branch automatically if `branch` does not exist yet.
+   * Blobs are uploaded in parallel to minimize latency.
    */
-  async createOrphanBranchWithFile(params: {
+  async commitFilesAtomic(params: {
     owner: string;
     repo: string;
     branch: string;
-    path: string;
-    contentBase64: string;
+    files: Array<{ path: string; contentBase64: string }>;
     commitMessage: string;
     token: string;
   }): Promise<void> {
-    const { owner, repo, branch, path, contentBase64, commitMessage, token } = params;
-    const base = `${this.apiBaseUrl}/repos/${owner}/${repo}/git`;
+    const { owner, repo, branch, files, commitMessage, token } = params;
+    if (files.length === 0) return;
 
-    const blobRes = await this.fetchImpl(`${base}/blobs`, {
-      method: 'POST',
-      headers: this.headers(token),
-      body: JSON.stringify({ content: contentBase64, encoding: 'base64' }),
-    });
-    if (!blobRes.ok) {
-      throw new Error(`Failed creating git blob (${blobRes.status}): ${await blobRes.text()}`);
+    const base = `${this.apiBaseUrl}/repos/${owner}/${repo}/git`;
+    const key = this.branchKey(owner, repo, branch);
+
+    // Fetch current branch head (cached) and upload all blobs in parallel!
+    const [headSha, blobShas] = await Promise.all([
+      this.getBranchHeadSha({ owner, repo, branch, token }),
+      Promise.all(
+        files.map(async (file) => {
+          const blobRes = await this.fetchImpl(`${base}/blobs`, {
+            method: 'POST',
+            headers: this.headers(token),
+            body: JSON.stringify({ content: file.contentBase64, encoding: 'base64' }),
+          });
+          if (!blobRes.ok) {
+            throw new Error(`Failed creating git blob (${blobRes.status}): ${await blobRes.text()}`);
+          }
+          const blob = (await blobRes.json()) as { sha: string };
+          return { path: file.path, sha: blob.sha };
+        }),
+      ),
+    ]);
+
+    const treePayload: {
+      base_tree?: string;
+      tree: Array<{ path: string; mode: '100644'; type: 'blob'; sha: string }>;
+    } = {
+      tree: blobShas.map((b) => ({
+        path: b.path,
+        mode: '100644',
+        type: 'blob',
+        sha: b.sha,
+      })),
+    };
+    if (headSha) {
+      treePayload.base_tree = headSha;
     }
-    const blob = (await blobRes.json()) as { sha: string };
 
     const treeRes = await this.fetchImpl(`${base}/trees`, {
       method: 'POST',
       headers: this.headers(token),
-      body: JSON.stringify({
-        tree: [{ path, mode: '100644', type: 'blob', sha: blob.sha }],
-      }),
+      body: JSON.stringify(treePayload),
     });
     if (!treeRes.ok) {
       throw new Error(`Failed creating git tree (${treeRes.status}): ${await treeRes.text()}`);
@@ -102,7 +166,7 @@ export class GitHubClient {
       body: JSON.stringify({
         message: commitMessage,
         tree: tree.sha,
-        parents: [],
+        parents: headSha ? [headSha] : [],
       }),
     });
     if (!commitRes.ok) {
@@ -110,49 +174,80 @@ export class GitHubClient {
     }
     const commit = (await commitRes.json()) as { sha: string };
 
-    const refRes = await this.fetchImpl(`${base}/refs`, {
-      method: 'POST',
-      headers: this.headers(token),
-      body: JSON.stringify({
-        ref: `refs/heads/${branch}`,
-        sha: commit.sha,
-      }),
-    });
-    if (!refRes.ok && refRes.status !== 422) {
-      throw new Error(`Failed creating branch ref (${refRes.status}): ${await refRes.text()}`);
-    }
-  }
-
-  async putFileToBranch(params: {
-    owner: string;
-    repo: string;
-    branch: string;
-    path: string;
-    contentBase64: string;
-    commitMessage: string;
-    token: string;
-  }): Promise<void> {
-    const encodedPath = params.path.split('/').map(encodeURIComponent).join('/');
-    const res = await this.fetchImpl(
-      `${this.apiBaseUrl}/repos/${params.owner}/${params.repo}/contents/${encodedPath}`,
-      {
-        method: 'PUT',
-        headers: this.headers(params.token),
+    if (!headSha) {
+      const refRes = await this.fetchImpl(`${base}/refs`, {
+        method: 'POST',
+        headers: this.headers(token),
         body: JSON.stringify({
-          message: params.commitMessage,
-          content: params.contentBase64,
-          branch: params.branch,
+          ref: `refs/heads/${branch}`,
+          sha: commit.sha,
         }),
-      },
-    );
-    if (!res.ok) {
-      throw new Error(`Failed uploading file "${params.path}" (${res.status}): ${await res.text()}`);
+      });
+      if (!refRes.ok && refRes.status !== 422) {
+        throw new Error(`Failed creating branch ref (${refRes.status}): ${await refRes.text()}`);
+      }
+      this.branchRefCache.set(key, { sha: commit.sha, expiresAtMs: Date.now() + this.cacheTtlMs });
+      return;
     }
+
+    // Fast-forward existing branch ref; retry once on 422 if another report moved head concurrently.
+    const updateRes = await this.fetchImpl(`${base}/refs/heads/${encodeURIComponent(branch)}`, {
+      method: 'PATCH',
+      headers: this.headers(token),
+      body: JSON.stringify({ sha: commit.sha, force: false }),
+    });
+
+    if (updateRes.ok) {
+      this.branchRefCache.set(key, { sha: commit.sha, expiresAtMs: Date.now() + this.cacheTtlMs });
+      return;
+    }
+
+    if (updateRes.status === 422) {
+      this.branchRefCache.delete(key);
+      const freshSha = await this.getBranchHeadSha({ owner, repo, branch, token, bypassCache: true });
+      if (freshSha) {
+        const retryTreeRes = await this.fetchImpl(`${base}/trees`, {
+          method: 'POST',
+          headers: this.headers(token),
+          body: JSON.stringify({ ...treePayload, base_tree: freshSha }),
+        });
+        if (!retryTreeRes.ok) {
+          throw new Error(`Failed retrying git tree (${retryTreeRes.status}): ${await retryTreeRes.text()}`);
+        }
+        const retryTree = (await retryTreeRes.json()) as { sha: string };
+        const retryCommitRes = await this.fetchImpl(`${base}/commits`, {
+          method: 'POST',
+          headers: this.headers(token),
+          body: JSON.stringify({
+            message: commitMessage,
+            tree: retryTree.sha,
+            parents: [freshSha],
+          }),
+        });
+        if (!retryCommitRes.ok) {
+          throw new Error(`Failed retrying git commit (${retryCommitRes.status}): ${await retryCommitRes.text()}`);
+        }
+        const retryCommit = (await retryCommitRes.json()) as { sha: string };
+        const retryRefRes = await this.fetchImpl(`${base}/refs/heads/${encodeURIComponent(branch)}`, {
+          method: 'PATCH',
+          headers: this.headers(token),
+          body: JSON.stringify({ sha: retryCommit.sha, force: false }),
+        });
+        if (!retryRefRes.ok) {
+          throw new Error(`Failed updating branch ref on retry (${retryRefRes.status}): ${await retryRefRes.text()}`);
+        }
+        this.branchRefCache.set(key, { sha: retryCommit.sha, expiresAtMs: Date.now() + this.cacheTtlMs });
+        return;
+      }
+    }
+
+    throw new Error(`Failed updating branch ref (${updateRes.status}): ${await updateRes.text()}`);
   }
 
   /**
-   * Attempts to ensure labels exist. Silently skips any label that cannot be created
-   * (e.g. insufficient permission) and returns only labels safe to attach.
+   * Ensures labels exist using an in-memory TTL cache so repeated reports skip
+   * `GET /labels` and `POST /labels` round-trips. Silently skips labels that
+   * cannot be created (e.g. insufficient permissions).
    */
   async ensureLabels(params: {
     owner: string;
@@ -161,43 +256,63 @@ export class GitHubClient {
     autoCreate: boolean;
     token: string;
   }): Promise<string[]> {
-    const existingRes = await this.fetchImpl(
-      `${this.apiBaseUrl}/repos/${params.owner}/${params.repo}/labels?per_page=100`,
-      { headers: this.headers(params.token) },
-    );
+    const key = this.repoKey(params.owner, params.repo);
+    let existingNames: Set<string>;
+    const cached = this.labelsCache.get(key);
 
-    if (!existingRes.ok) {
-      return [];
+    if (cached && cached.expiresAtMs > Date.now()) {
+      existingNames = cached.names;
+    } else {
+      const existingRes = await this.fetchImpl(
+        `${this.apiBaseUrl}/repos/${params.owner}/${params.repo}/labels?per_page=100`,
+        { headers: this.headers(params.token) },
+      );
+
+      if (!existingRes.ok) {
+        return [];
+      }
+
+      const existingList = (await existingRes.json()) as Array<{ name: string }>;
+      existingNames = new Set(existingList.map((l) => l.name.toLowerCase()));
+      this.labelsCache.set(key, {
+        names: existingNames,
+        expiresAtMs: Date.now() + this.cacheTtlMs,
+      });
     }
 
-    const existingList = (await existingRes.json()) as Array<{ name: string }>;
-    const existingNames = new Set(existingList.map((l) => l.name.toLowerCase()));
     const result: string[] = [];
+    const missing: string[] = [];
 
     for (const label of params.labels) {
       if (existingNames.has(label.toLowerCase())) {
         result.push(label);
-        continue;
+      } else if (params.autoCreate) {
+        missing.push(label);
       }
+    }
 
-      if (!params.autoCreate) {
-        continue;
-      }
-
-      const color = DEFAULT_LABEL_COLORS[label.toLowerCase()] ?? '6b7280';
-      const createRes = await this.fetchImpl(
-        `${this.apiBaseUrl}/repos/${params.owner}/${params.repo}/labels`,
-        {
-          method: 'POST',
-          headers: this.headers(params.token),
-          body: JSON.stringify({ name: label, color }),
-        },
+    if (missing.length > 0) {
+      const created = await Promise.all(
+        missing.map(async (label) => {
+          const color = DEFAULT_LABEL_COLORS[label.toLowerCase()] ?? '6b7280';
+          const createRes = await this.fetchImpl(
+            `${this.apiBaseUrl}/repos/${params.owner}/${params.repo}/labels`,
+            {
+              method: 'POST',
+              headers: this.headers(params.token),
+              body: JSON.stringify({ name: label, color }),
+            },
+          );
+          if (createRes.ok || createRes.status === 422) {
+            existingNames.add(label.toLowerCase());
+            return label;
+          }
+          return null;
+        }),
       );
-
-      if (createRes.ok || createRes.status === 422) {
-        result.push(label);
+      for (const label of created) {
+        if (label) result.push(label);
       }
-      // 403/404 are intentionally skipped so missing label permissions don't block issue creation.
     }
 
     return result;

@@ -403,15 +403,17 @@ export class PostgresConfigStore implements ProjectRepository {
   }
 
   async recordReport(entry: Omit<ReportLogEntry, 'createdAt'>): Promise<void> {
-    const proj = await this.getProjectRecord(entry.projectKey);
     await this.pool.query(
       `INSERT INTO bugdrop_reports (
         id, project_id, project_key, title, category, severity,
         issue_number, screenshot_count, page_url, reporter_name, reporter_email
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      ) VALUES (
+        $1,
+        (SELECT id FROM bugdrop_projects WHERE project_key = $2 LIMIT 1),
+        $2, $3, $4, $5, $6, $7, $8, $9, $10
+      )`,
       [
         entry.id,
-        proj?.id ?? null,
         entry.projectKey,
         entry.title,
         entry.category,

@@ -238,9 +238,11 @@ describe('POST /v1/reports', () => {
     expect(data.issueNumber).toBeUndefined();
     expect(data.issueUrl).toBeUndefined();
 
-    // Verify orphan branch created for first image, contents PUT used for second image.
+    // Verify atomic multi-file commit: 2 parallel blobs + 1 tree + 1 commit + 1 orphan ref.
+    expect(calls.filter((c) => c.url.endsWith('/git/blobs'))).toHaveLength(2);
+    expect(calls.filter((c) => c.url.endsWith('/git/trees'))).toHaveLength(1);
+    expect(calls.filter((c) => c.url.endsWith('/git/commits'))).toHaveLength(1);
     expect(calls.some((c) => c.url.endsWith('/git/refs'))).toBe(true);
-    expect(calls.some((c) => c.url.includes('/contents/reports/'))).toBe(true);
 
     const issueCall = calls.find((c) => c.url.endsWith('/issues'));
     const issueBody = issueCall?.body as { title: string; body: string; labels: string[] };

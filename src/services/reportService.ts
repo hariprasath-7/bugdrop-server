@@ -48,16 +48,6 @@ export class ReportService {
       throw new Error(`Storage adapter "${project.storage}" is not registered`);
     }
 
-    const assets =
-      report.screenshots.length > 0
-        ? await adapter.uploadScreenshots({
-            reportId,
-            project,
-            screenshots: report.screenshots,
-            token,
-          })
-        : [];
-
     const desiredLabels = Array.from(
       new Set([
         ...(project.labels.base ?? ['bugdrop']),
@@ -66,13 +56,24 @@ export class ReportService {
       ]),
     );
 
-    const safeLabels = await this.options.github.ensureLabels({
-      owner: project.owner,
-      repo: project.repo,
-      labels: desiredLabels,
-      autoCreate: project.labels.autoCreate,
-      token,
-    });
+    // Run screenshot upload and label resolution concurrently to cut submit latency.
+    const [assets, safeLabels] = await Promise.all([
+      report.screenshots.length > 0
+        ? adapter.uploadScreenshots({
+            reportId,
+            project,
+            screenshots: report.screenshots,
+            token,
+          })
+        : Promise.resolve([]),
+      this.options.github.ensureLabels({
+        owner: project.owner,
+        repo: project.repo,
+        labels: desiredLabels,
+        autoCreate: project.labels.autoCreate,
+        token,
+      }),
+    ]);
 
     const issue = await this.options.github.createIssue({
       owner: project.owner,
@@ -83,9 +84,10 @@ export class ReportService {
       token,
     });
 
+    // Fire-and-forget report logging so database latency doesn't delay the user response.
     if (this.options.onReportCreated) {
-      try {
-        await this.options.onReportCreated({
+      void this.options
+        .onReportCreated({
           id: reportId,
           projectKey: report.projectKey,
           title: report.title,
@@ -96,18 +98,18 @@ export class ReportService {
           pageUrl: report.environment.url,
           reporterName: report.reporter?.name ?? null,
           reporterEmail: report.reporter?.email ?? null,
+        })
+        .catch((err) => {
+          console.error(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              service: 'bugdrop-server',
+              event: 'report_log_error',
+              reportId,
+              message: err instanceof Error ? err.message : 'unknown',
+            }),
+          );
         });
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            ts: new Date().toISOString(),
-            service: 'bugdrop-server',
-            event: 'report_log_error',
-            reportId,
-            message: err instanceof Error ? err.message : 'unknown',
-          }),
-        );
-      }
     }
 
     const response: CreateReportResponse = {
