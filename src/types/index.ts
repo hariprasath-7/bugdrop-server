@@ -44,6 +44,22 @@ export interface ConsoleErrorEntry {
   timestamp: string;
 }
 
+export interface NetworkErrorEntry {
+  method: string;
+  url: string;
+  status: number;
+  statusText?: string;
+  durationMs?: number;
+  source?: 'fetch' | 'xhr';
+  timestamp: string;
+}
+
+export interface BreadcrumbEntry {
+  type: 'navigation' | 'click';
+  message: string;
+  timestamp: string;
+}
+
 export interface EnvironmentInfo {
   url: string;
   pathname?: string;
@@ -77,6 +93,8 @@ export interface ValidatedReport {
   reporter?: ReporterInfo;
   environment: EnvironmentInfo;
   consoleErrors: ConsoleErrorEntry[];
+  networkErrors: NetworkErrorEntry[];
+  breadcrumbs: BreadcrumbEntry[];
   screenshots: ScreenshotInput[];
   honeypot?: string;
   turnstileToken?: string;

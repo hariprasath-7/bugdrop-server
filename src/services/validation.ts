@@ -14,6 +14,22 @@ const consoleErrorSchema = z.object({
   timestamp: z.string().max(64),
 });
 
+const networkErrorSchema = z.object({
+  method: z.string().max(16),
+  url: z.string().max(1024),
+  status: z.number().int().min(0).max(999),
+  statusText: z.string().max(120).optional(),
+  durationMs: z.number().int().min(0).max(600_000).optional(),
+  source: z.enum(['fetch', 'xhr']).optional(),
+  timestamp: z.string().max(64),
+});
+
+const breadcrumbSchema = z.object({
+  type: z.enum(['navigation', 'click']),
+  message: z.string().max(300),
+  timestamp: z.string().max(64),
+});
+
 const environmentSchema = z.object({
   url: z.string().url().max(2048),
   pathname: z.string().max(1024).optional(),
@@ -62,6 +78,8 @@ const baseReportSchema = z.object({
   reporter: reporterSchema,
   environment: environmentSchema,
   consoleErrors: z.array(consoleErrorSchema).max(50).default([]),
+  networkErrors: z.array(networkErrorSchema).max(30).default([]),
+  breadcrumbs: z.array(breadcrumbSchema).max(40).default([]),
   honeypot: z.string().max(200).optional(),
   turnstileToken: z.string().max(4096).optional(),
   metadata: metadataSchema,
@@ -223,6 +241,8 @@ export async function parseReportRequest(request: Request): Promise<ValidatedRep
     reporter: result.data.reporter,
     environment: result.data.environment,
     consoleErrors: result.data.consoleErrors,
+    networkErrors: result.data.networkErrors,
+    breadcrumbs: result.data.breadcrumbs,
     honeypot: result.data.honeypot,
     turnstileToken: result.data.turnstileToken,
     metadata: result.data.metadata,

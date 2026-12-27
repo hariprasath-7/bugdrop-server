@@ -111,6 +111,39 @@ export function formatIssueBody(params: {
     lines.push('');
   }
 
+  if (report.networkErrors.length > 0) {
+    lines.push('<details>');
+    lines.push(`<summary>Failed Network Requests (${report.networkErrors.length})</summary>`);
+    lines.push('');
+    lines.push('| Method | Status | URL | Duration | Time |');
+    lines.push('| --- | --- | --- | --- | --- |');
+    for (const entry of report.networkErrors) {
+      const statusLabel = entry.status === 0 ? 'ERR' : String(entry.status);
+      const durationLabel = entry.durationMs !== undefined ? `${entry.durationMs}ms` : '—';
+      const safeUrl = escapeMarkdown(entry.url).replaceAll('|', '\\|');
+      lines.push(
+        `| \`${escapeMarkdown(entry.method)}\` | \`${statusLabel}\` | \`${safeUrl}\` | ${durationLabel} | ${escapeMarkdown(entry.timestamp)} |`,
+      );
+    }
+    lines.push('');
+    lines.push('</details>');
+    lines.push('');
+  }
+
+  if (report.breadcrumbs.length > 0) {
+    lines.push('<details>');
+    lines.push(`<summary>User Breadcrumbs (${report.breadcrumbs.length})</summary>`);
+    lines.push('');
+    lines.push('```text');
+    for (const crumb of report.breadcrumbs) {
+      lines.push(`[${crumb.timestamp}] [${crumb.type}] ${crumb.message}`);
+    }
+    lines.push('```');
+    lines.push('');
+    lines.push('</details>');
+    lines.push('');
+  }
+
   lines.push('---');
   lines.push('*Submitted automatically via [BugDrop](https://github.com/hariprasath-7/bugdrop).*');
 

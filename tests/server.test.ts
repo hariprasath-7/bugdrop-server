@@ -381,4 +381,54 @@ describe('POST /v1/reports', () => {
     expect((await makeReq()).status).toBe(201);
     expect((await makeReq()).status).toBe(429);
   });
+
+  it('includes optional networkErrors and breadcrumbs in formatted issue body', async () => {
+    const { app, calls } = makeTestApp();
+    const res = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://app.example.com',
+      },
+      body: JSON.stringify({
+        projectKey: 'demo',
+        title: 'API checkout failed',
+        description: 'Clicking Pay returned HTTP 500.',
+        environment: sampleEnv,
+        networkErrors: [
+          {
+            method: 'POST',
+            url: 'https://api.example.com/checkout?token=[redacted]',
+            status: 500,
+            durationMs: 243,
+            source: 'fetch',
+            timestamp: '2026-12-27T08:00:00.000Z',
+          },
+        ],
+        breadcrumbs: [
+          {
+            type: 'navigation',
+            message: '/cart -> /checkout',
+            timestamp: '2026-12-27T07:59:55.000Z',
+          },
+          {
+            type: 'click',
+            message: 'button "Pay now"',
+            timestamp: '2026-12-27T07:59:59.000Z',
+          },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    const issueCall = calls.find((c) => c.url.endsWith('/issues'));
+    expect(issueCall).toBeDefined();
+    const bodyText = (issueCall?.body as { body: string }).body;
+    expect(bodyText).toContain('Failed Network Requests (1)');
+    expect(bodyText).toContain('POST');
+    expect(bodyText).toContain('243ms');
+    expect(bodyText).toContain('User Breadcrumbs (2)');
+    expect(bodyText).toContain('/cart -> /checkout');
+    expect(bodyText).toContain('button "Pay now"');
+  });
 });
