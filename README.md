@@ -1,15 +1,18 @@
 # bugdrop-server
 
-Self-hosted backend for [BugDrop](https://github.com/hariprasath-7/bugdrop). It validates incoming bug reports, uploads screenshots to an orphan `bugdrop-assets` branch in the target private repository, and creates structured GitHub Issues using a GitHub App.
+Self-hosted backend for [BugDrop](https://github.com/hariprasath-7/bugdrop) — also hosted live at **[bugdrop-server.vercel.app](https://bugdrop-server.vercel.app/health)** and managed via **[bugdrop-dashboard](https://bugdrop-dashboard.vercel.app)** ([repo](https://github.com/hariprasath-7/bugdrop-dashboard-)).
+
+It validates incoming bug reports (plus optional `consoleErrors`, `networkErrors`, and `breadcrumbs`), uploads compressed screenshots atomically to an orphan `bugdrop-assets` branch in the target private repository, and creates structured GitHub Issues using a GitHub App.
 
 ## GitHub App Setup
 
 1. Create a GitHub App in your GitHub account or organization settings (`https://github.com/settings/apps`).
-2. Under **Permissions & events → Repository permissions**, grant:
+2. Under **General → Display information**, upload a square **Logo** (e.g. `bugdrop-logo.png` from `bugdrop-dashboard/public`) so the OAuth Authorize screen shows your icon cleanly.
+3. Under **Permissions & events → Repository permissions**, grant:
    - **Issues**: Read & write (create issues and apply/create labels)
    - **Contents**: Read & write (create orphan `bugdrop-assets` branch and commit screenshots)
-3. Under **Credentials → Key pairs → New key**, generate and download a `.pem` private key. Never commit this file.
-4. Under **Install App**, install the app on each private repository you want BugDrop to report into.
+4. Under **Credentials → Key pairs → New key**, generate and download a `.pem` private key. Never commit this file.
+5. Under **Install App**, install the app on each private repository you want BugDrop to report into.
 
 ## Local Configuration
 
@@ -44,21 +47,23 @@ Fill in `GITHUB_APP_ID` (numeric App ID from **General**), `GITHUB_APP_PRIVATE_K
 
 ## Deploy to Vercel (Recommended)
 
-`src/index.ts` exports the Hono app as the default export, so Vercel's zero-config Hono runtime deploys it directly with zero extra adapter code.
+Because the repository includes a root `Dockerfile`, Vercel deploys `bugdrop-server` on the **Container Runtime** (listening on `PORT=80` via `dist/server.js`). `src/index.ts` also exports the Hono app for serverless usage.
 
 1. Push `bugdrop-server` to GitHub (confirm `.env`, `bugdrop.config.json`, and `*.pem` are not committed).
-2. In [Vercel](https://vercel.com/new), import your `bugdrop-server` repository (Vercel auto-detects **Hono**).
+2. In [Vercel](https://vercel.com/new), import your `bugdrop-server` repository.
 3. Under **Environment Variables**, add:
    - `GITHUB_APP_ID`: your numeric GitHub App ID.
    - `GITHUB_APP_PRIVATE_KEY`: full contents of your `.pem` file (actual newlines or `\n`-escaped single line both work).
-   - `BUGDROP_CONFIG_JSON`: single-line JSON config for your production sites. Set `"requireOrigin": true` and list your exact HTTPS origins (never commit private repo names to a public repo).
+   - `BUGDROP_CONFIG_JSON`: single-line JSON config for your production sites (optional if using Supabase Postgres below). Set `"requireOrigin": true` and list exact HTTPS origins.
+   - `DATABASE_URL` *(or Vercel Supabase integration's auto-injected `POSTGRES_URL` / `POSTGRES_URL_NON_POOLING`)*: for the dynamic project registry.
+   - `ADMIN_API_KEY`: strong random Bearer token matching `BUGDROP_ADMIN_API_KEY` on `bugdrop-dashboard`.
    - `TURNSTILE_SECRET_KEY`: optional, if Turnstile is enabled for any project.
 4. Click **Deploy**.
 5. Verify `https://<your-project>.vercel.app/health` returns `{"status":"ok",...}`.
 
 > **Vercel notes:**
-> - Request payload limit on Vercel Functions is **4.5 MB** (1–2 compressed BugDrop screenshots fit comfortably).
-> - In-memory rate limiting runs per warm function instance; enable Cloudflare Turnstile (`turnstile.enabled: true`) or swap in a shared store (e.g. Upstash Redis) for strict global rate limiting.
+> - In-memory rate limiting runs per warm container instance; enable Cloudflare Turnstile (`turnstile.enabled: true`) or swap in a shared store (e.g. Upstash Redis) for strict global rate limiting.
+> - `sslmode` / `uselibpqcompat` query parameters are automatically stripped from Postgres URLs so `pg@8` works cleanly with Supabase's TLS pooler.
 
 ## Dynamic Project Registry (Supabase / Postgres)
 
@@ -90,8 +95,8 @@ npm run build
 
 ## Endpoints
 
-- `GET /health` → `{ "status": "ok", "version": "0.1.0", "uptimeSeconds": 12 }`
-- `POST /v1/reports` → accepts JSON or `multipart/form-data`, returns `201 { id, status: "created", issueNumber?, issueUrl? }`
+- `GET /health` → `{ "status": "ok", "version": "0.1.0", "credentialsConfigured": true, "dbConfigured": true, "adminApiEnabled": true, "configSource": "...", "configValid": true }`
+- `POST /v1/reports` → accepts JSON or `multipart/form-data` (supports optional `consoleErrors`, `networkErrors`, and `breadcrumbs`), returns `201 { id, status: "created", issueNumber?, issueUrl? }`
 
 `issueUrl` and `issueNumber` are omitted by default so private repository URLs, names, and issue counts are not exposed to anonymous reporters. Set `"exposeIssueUrl": true` and/or `"exposeIssueNumber": true` per project only for internal teams.
 
