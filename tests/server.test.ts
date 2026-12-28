@@ -6,6 +6,7 @@ import { createGitHubAppJwt } from '../src/github/auth.js';
 import { GitHubClient } from '../src/github/client.js';
 import { GitHubBranchStorageAdapter } from '../src/storage/githubBranch.js';
 import { InMemoryConfigStore, parseConfigJson } from '../src/config/store.js';
+import { PostgresConfigStore } from '../src/config/postgresStore.js';
 import { ReportService } from '../src/services/reportService.js';
 import { createApp } from '../src/api/app.js';
 
@@ -316,10 +317,23 @@ describe('POST /v1/reports', () => {
       }),
     });
     expect(badOrigin.status).toBe(403);
+    expect(badOrigin.headers.get('access-control-allow-origin')).toBe('https://evil.example.com');
+    const badOriginBody = (await badOrigin.json()) as {
+      error: string;
+      hint?: string;
+      setupUrl?: string;
+    };
+    expect(badOriginBody.hint).toContain('BugDrop Dashboard');
+    expect(badOriginBody.setupUrl).toBe(
+      'https://bugdrop-dashboard.vercel.app/dashboard/demo?approveOrigin=https%3A%2F%2Fevil.example.com',
+    );
 
     const unknownProj = await app.request('/v1/reports', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://new-app.example.com',
+      },
       body: JSON.stringify({
         projectKey: 'nope',
         title: 'Unknown project',
@@ -328,6 +342,15 @@ describe('POST /v1/reports', () => {
       }),
     });
     expect(unknownProj.status).toBe(404);
+    const unknownBody = (await unknownProj.json()) as {
+      error: string;
+      hint?: string;
+      setupUrl?: string;
+    };
+    expect(unknownBody.hint).toContain('Authorize and register');
+    expect(unknownBody.setupUrl).toBe(
+      'https://bugdrop-dashboard.vercel.app/dashboard?setup=1&projectKey=nope&origin=https%3A%2F%2Fnew-app.example.com',
+    );
 
     const bot = await app.request('/v1/reports', {
       method: 'POST',
@@ -430,5 +453,49 @@ describe('POST /v1/reports', () => {
     expect(bodyText).toContain('User Breadcrumbs (2)');
     expect(bodyText).toContain('/cart -> /checkout');
     expect(bodyText).toContain('button "Pay now"');
+  });
+
+  it('does not cache missing projects in PostgresConfigStore', async () => {
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: 'proj-1',
+            project_key: 'fresh-proj',
+            owner_user_id: null,
+            display_name: 'Fresh',
+            github_owner: 'acme',
+            github_repo: 'fresh',
+            installation_id: null,
+            allowed_origins: ['https://fresh.example.com'],
+            require_origin: true,
+            assets_branch: 'bugdrop-assets',
+            storage: 'github-branch',
+            expose_issue_url: false,
+            expose_issue_number: false,
+            title_prefix: '[BugDrop]',
+            labels_base: ['bugdrop'],
+            labels_auto_create: true,
+            rate_limit_window_ms: null,
+            rate_limit_per_ip: null,
+            rate_limit_per_project: null,
+            turnstile_enabled: false,
+            turnstile_secret_env: null,
+            is_active: true,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        ],
+      });
+    const store = new PostgresConfigStore({ query } as unknown as ConstructorParameters<
+      typeof PostgresConfigStore
+    >[0]);
+
+    expect(await store.getProject('fresh-proj')).toBeNull();
+    const second = await store.getProject('fresh-proj');
+    expect(second?.repo).toBe('fresh');
+    expect(query).toHaveBeenCalledTimes(2);
   });
 });

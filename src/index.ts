@@ -107,6 +107,7 @@ const app = createApp({
     perProject: serverEnv.rateLimitPerProject,
   },
   defaultTurnstileSecretKey: serverEnv.turnstileSecretKey,
+  dashboardUrl: serverEnv.dashboardUrl,
   getHealthDetails: () => ({
     credentialsConfigured,
     dbConfigured,

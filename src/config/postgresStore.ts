@@ -215,7 +215,13 @@ export class PostgresConfigStore implements ProjectRepository {
 
     const record = await this.getProjectRecord(projectKey);
     const config = record && record.isActive ? recordToProjectConfig(record) : null;
-    this.cache.set(projectKey, { config, expiresAtMs: Date.now() + this.cacheTtlMs });
+    // Never cache missing/inactive results so newly registered projects work immediately
+    // across all warm serverless instances.
+    if (config) {
+      this.cache.set(projectKey, { config, expiresAtMs: Date.now() + this.cacheTtlMs });
+    } else {
+      this.cache.delete(projectKey);
+    }
     return config;
   }
 

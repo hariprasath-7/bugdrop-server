@@ -20,6 +20,7 @@ export interface ServerEnv {
   rateLimitPerIp: number;
   rateLimitPerProject: number;
   turnstileSecretKey: string | null;
+  dashboardUrl: string;
 }
 
 function parsePositiveInt(value: string | undefined, fallback: number): number {
@@ -67,6 +68,9 @@ export function loadServerEnvSync(): ServerEnv {
     rateLimitPerIp: parsePositiveInt(process.env.RATE_LIMIT_PER_IP, 10),
     rateLimitPerProject: parsePositiveInt(process.env.RATE_LIMIT_PER_PROJECT, 60),
     turnstileSecretKey: process.env.TURNSTILE_SECRET_KEY?.trim() || null,
+    dashboardUrl: (
+      process.env.DASHBOARD_URL?.trim() || 'https://bugdrop-dashboard.vercel.app'
+    ).replace(/\/+$/, ''),
   };
 }
 

@@ -22,7 +22,10 @@ export interface CreateAppOptions {
   logger?: (entry: Record<string, unknown>) => void;
   getHealthDetails?: () => Record<string, unknown>;
   adminRouter?: Hono;
+  dashboardUrl?: string;
 }
+
+const DEFAULT_DASHBOARD_URL = 'https://bugdrop-dashboard.vercel.app';
 
 function defaultLogger(entry: Record<string, unknown>): void {
   console.log(JSON.stringify({ ts: new Date().toISOString(), service: 'bugdrop-server', ...entry }));
@@ -51,6 +54,7 @@ export function createApp(options: CreateAppOptions): Hono {
   };
   const verifyTurnstileFn = options.verifyTurnstile ?? verifyTurnstileToken;
   const log = options.logger ?? defaultLogger;
+  const dashboardUrl = (options.dashboardUrl ?? DEFAULT_DASHBOARD_URL).replace(/\/+$/, '');
 
   if (options.adminRouter) {
     app.route('/v1/admin', options.adminRouter);
@@ -126,18 +130,66 @@ export function createApp(options: CreateAppOptions): Hono {
 
     if (!project) {
       setCors(origin);
-      log({ event: 'report_rejected', reason: 'unknown_project', status: 404 });
-      return c.json({ error: `Unknown projectKey "${report.projectKey}"` }, 404);
+      const setupParams = new URLSearchParams({
+        setup: '1',
+        projectKey: report.projectKey,
+      });
+      if (origin) setupParams.set('origin', origin);
+      const setupUrl = `${dashboardUrl}/dashboard?${setupParams.toString()}`;
+      log({
+        event: 'report_rejected',
+        reason: 'unknown_project',
+        projectKey: report.projectKey,
+        origin: origin ?? null,
+        status: 404,
+      });
+      return c.json(
+        {
+          error: `Unknown projectKey "${report.projectKey}"`,
+          hint: 'Authorize and register this project through the BugDrop Dashboard before sending reports. Do not invent a projectKey.',
+          setupUrl,
+        },
+        404,
+      );
     }
 
     if (project.requireOrigin && !origin) {
-      log({ event: 'report_rejected', reason: 'missing_origin', status: 403 });
-      return c.json({ error: 'Origin header is required for this project' }, 403);
+      log({
+        event: 'report_rejected',
+        reason: 'missing_origin',
+        projectKey: report.projectKey,
+        status: 403,
+      });
+      return c.json(
+        {
+          error: 'Origin header is required for this project',
+          hint: 'Send reports from an allowed browser origin configured in the BugDrop Dashboard.',
+          setupUrl: `${dashboardUrl}/dashboard/${encodeURIComponent(report.projectKey)}`,
+        },
+        403,
+      );
     }
 
     if (origin && !isOriginAllowed(origin, project.allowedOrigins)) {
-      log({ event: 'report_rejected', reason: 'disallowed_origin', status: 403 });
-      return c.json({ error: 'Origin is not allowed for this project' }, 403);
+      // Allow browser JS to read the 403 error + setupUrl cleanly while still blocking submission.
+      setCors(origin);
+      const approveParams = new URLSearchParams({ approveOrigin: origin });
+      const setupUrl = `${dashboardUrl}/dashboard/${encodeURIComponent(report.projectKey)}?${approveParams.toString()}`;
+      log({
+        event: 'report_rejected',
+        reason: 'disallowed_origin',
+        projectKey: report.projectKey,
+        origin,
+        status: 403,
+      });
+      return c.json(
+        {
+          error: 'Origin is not allowed for this project',
+          hint: 'Authorize this origin in the BugDrop Dashboard so this site can send reports.',
+          setupUrl,
+        },
+        403,
+      );
     }
 
     setCors(origin);

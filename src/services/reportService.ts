@@ -84,10 +84,10 @@ export class ReportService {
       token,
     });
 
-    // Fire-and-forget report logging so database latency doesn't delay the user response.
+    // Await report logging safely so serverless runtimes don't drop DB rows after returning 201.
     if (this.options.onReportCreated) {
-      void this.options
-        .onReportCreated({
+      try {
+        await this.options.onReportCreated({
           id: reportId,
           projectKey: report.projectKey,
           title: report.title,
@@ -98,18 +98,18 @@ export class ReportService {
           pageUrl: report.environment.url,
           reporterName: report.reporter?.name ?? null,
           reporterEmail: report.reporter?.email ?? null,
-        })
-        .catch((err) => {
-          console.error(
-            JSON.stringify({
-              ts: new Date().toISOString(),
-              service: 'bugdrop-server',
-              event: 'report_log_error',
-              reportId,
-              message: err instanceof Error ? err.message : 'unknown',
-            }),
-          );
         });
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            service: 'bugdrop-server',
+            event: 'report_log_error',
+            reportId,
+            message: err instanceof Error ? err.message : 'unknown',
+          }),
+        );
+      }
     }
 
     const response: CreateReportResponse = {
