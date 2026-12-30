@@ -27,6 +27,17 @@ interface CachedLabels {
   expiresAtMs: number;
 }
 
+interface CachedAssignees {
+  logins: Set<string>;
+  expiresAtMs: number;
+}
+
+export interface AssigneeFilterResult {
+  valid: string[];
+  invalid: string[];
+  checked: boolean;
+}
+
 interface CachedBranchRef {
   sha: string | null; // null means branch confirmed missing (not cached long)
   expiresAtMs: number;
@@ -37,6 +48,7 @@ export class GitHubClient {
   private readonly fetchImpl: typeof fetch;
   private readonly cacheTtlMs: number;
   private readonly labelsCache = new Map<string, CachedLabels>();
+  private readonly assigneesCache = new Map<string, CachedAssignees>();
   private readonly branchRefCache = new Map<string, CachedBranchRef>();
 
   constructor(options: GitHubClientOptions = {}) {
@@ -318,26 +330,140 @@ export class GitHubClient {
     return result;
   }
 
+  /**
+   * Lists assignable GitHub logins (lowercase) for a repo using an in-memory TTL cache.
+   * Caps pagination at 5 pages (500 users) and returns null if the lookup fails so callers
+   * never block submissions or emit false warnings during API outages.
+   */
+  async listAssignableLogins(params: {
+    owner: string;
+    repo: string;
+    token: string;
+    bypassCache?: boolean;
+  }): Promise<Set<string> | null> {
+    const key = this.repoKey(params.owner, params.repo);
+    if (!params.bypassCache) {
+      const cached = this.assigneesCache.get(key);
+      if (cached && cached.expiresAtMs > Date.now()) {
+        return cached.logins;
+      }
+    }
+
+    const logins = new Set<string>();
+    const maxPages = 5;
+
+    for (let page = 1; page <= maxPages; page++) {
+      const res = await this.fetchImpl(
+        `${this.apiBaseUrl}/repos/${params.owner}/${params.repo}/assignees?per_page=100&page=${page}`,
+        { headers: this.headers(params.token) },
+      );
+
+      if (!res.ok) {
+        return null;
+      }
+
+      const list = (await res.json()) as Array<{ login?: string }>;
+      for (const user of list) {
+        if (user.login) logins.add(user.login.toLowerCase());
+      }
+
+      const linkHeader = res.headers.get('link') ?? '';
+      if (list.length < 100 || !linkHeader.includes('rel="next"')) {
+        break;
+      }
+    }
+
+    this.assigneesCache.set(key, {
+      logins,
+      expiresAtMs: Date.now() + this.cacheTtlMs,
+    });
+    return logins;
+  }
+
+  /**
+   * Splits candidate GitHub usernames into assignable vs. non-assignable logins.
+   * When GitHub cannot be queried (`checked: false`), keeps all candidates as `valid`
+   * so callers fall back gracefully without false warnings.
+   */
+  async filterValidAssignees(params: {
+    owner: string;
+    repo: string;
+    candidates: string[];
+    token: string;
+    bypassCache?: boolean;
+  }): Promise<AssigneeFilterResult> {
+    if (params.candidates.length === 0) {
+      return { valid: [], invalid: [], checked: true };
+    }
+
+    const assignable = await this.listAssignableLogins({
+      owner: params.owner,
+      repo: params.repo,
+      token: params.token,
+      bypassCache: params.bypassCache,
+    });
+
+    if (!assignable) {
+      return { valid: [...params.candidates], invalid: [], checked: false };
+    }
+
+    const valid: string[] = [];
+    const invalid: string[] = [];
+    for (const candidate of params.candidates) {
+      if (assignable.has(candidate.toLowerCase())) {
+        valid.push(candidate);
+      } else {
+        invalid.push(candidate);
+      }
+    }
+
+    return { valid, invalid, checked: true };
+  }
+
   async createIssue(params: {
     owner: string;
     repo: string;
     title: string;
     body: string;
     labels: string[];
+    assignees?: string[];
     token: string;
   }): Promise<GitHubIssueResult> {
-    const res = await this.fetchImpl(
-      `${this.apiBaseUrl}/repos/${params.owner}/${params.repo}/issues`,
-      {
+    const endpoint = `${this.apiBaseUrl}/repos/${params.owner}/${params.repo}/issues`;
+    const basePayload = {
+      title: params.title,
+      body: params.body,
+      labels: params.labels,
+    };
+    const assignees = params.assignees?.filter(Boolean) ?? [];
+
+    let res = await this.fetchImpl(endpoint, {
+      method: 'POST',
+      headers: this.headers(params.token),
+      body: JSON.stringify(assignees.length > 0 ? { ...basePayload, assignees } : basePayload),
+    });
+
+    // Never fail a bug report if GitHub rejects an assignee (e.g. non-collaborator/typo).
+    if (!res.ok && res.status === 422 && assignees.length > 0) {
+      const errText = await res.text().catch(() => '');
+      console.warn(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          service: 'bugdrop-server',
+          event: 'issue_assign_fallback',
+          owner: params.owner,
+          repo: params.repo,
+          assignees,
+          status: res.status,
+          message: errText.slice(0, 300),
+        }),
+      );
+      res = await this.fetchImpl(endpoint, {
         method: 'POST',
         headers: this.headers(params.token),
-        body: JSON.stringify({
-          title: params.title,
-          body: params.body,
-          labels: params.labels,
-        }),
-      },
-    );
+        body: JSON.stringify(basePayload),
+      });
+    }
 
     if (!res.ok) {
       throw new Error(`Failed creating GitHub issue (${res.status}): ${await res.text()}`);

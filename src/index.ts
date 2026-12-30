@@ -95,6 +95,8 @@ const reportService = new ReportService({
 const adminRouter = createAdminRoutes({
   repository: pgStore,
   adminApiKey: serverEnv.adminApiKey,
+  github,
+  tokenProvider,
 });
 
 const app = createApp({

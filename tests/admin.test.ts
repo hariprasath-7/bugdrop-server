@@ -82,6 +82,13 @@ function makeFakeRepository(): ProjectRepository {
           enabled: input.turnstile?.enabled ?? existing.turnstile.enabled,
           secretEnv: input.turnstile?.secretEnv ?? existing.turnstile.secretEnv,
         },
+        notifications: input.notifications
+          ? {
+              enabled: input.notifications.enabled ?? existing.notifications?.enabled ?? true,
+              githubUsers: input.notifications.githubUsers ?? existing.notifications?.githubUsers ?? [],
+              minSeverity: input.notifications.minSeverity ?? existing.notifications?.minSeverity ?? 'low',
+            }
+          : existing.notifications,
         updatedAt: new Date().toISOString(),
       };
       projects.set(key, updated);

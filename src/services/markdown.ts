@@ -13,8 +13,9 @@ export function formatIssueBody(params: {
   reportId: string;
   report: ValidatedReport;
   assets: UploadedAsset[];
+  notifyUsers?: string[];
 }): string {
-  const { reportId, report, assets } = params;
+  const { reportId, report, assets, notifyUsers } = params;
   const lines: string[] = [];
 
   lines.push('### Description');
@@ -141,6 +142,12 @@ export function formatIssueBody(params: {
     lines.push('```');
     lines.push('');
     lines.push('</details>');
+    lines.push('');
+  }
+
+  if (notifyUsers && notifyUsers.length > 0) {
+    const mentions = notifyUsers.map((u) => `@${u}`).join(' ');
+    lines.push(`**Notify:** ${mentions}`);
     lines.push('');
   }
 

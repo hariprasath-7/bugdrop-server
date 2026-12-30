@@ -17,9 +17,16 @@ export interface ProjectTurnstileConfig {
   secretEnv?: string;
 }
 
+export interface ProjectNotificationsConfig {
+  enabled: boolean;
+  githubUsers?: string[];
+  minSeverity?: BugSeverity;
+}
+
 export interface ProjectConfig {
   owner: string;
   repo: string;
+  ownerGithubLogin?: string;
   installationId?: number;
   allowedOrigins: string[];
   requireOrigin: boolean;
@@ -31,6 +38,7 @@ export interface ProjectConfig {
   labels: ProjectLabelsConfig;
   rateLimit?: Partial<ProjectRateLimitConfig>;
   turnstile?: ProjectTurnstileConfig;
+  notifications?: ProjectNotificationsConfig;
 }
 
 export interface BugDropServerConfig {

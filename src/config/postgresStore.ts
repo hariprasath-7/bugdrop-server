@@ -1,10 +1,18 @@
 import type pg from 'pg';
-import type { ConfigStore, ProjectConfig } from '../types/index.js';
+import type { BugSeverity, ConfigStore, ProjectConfig } from '../types/index.js';
+import { sanitizeGitHubUsernames } from '../services/notifications.js';
+
+export interface ProjectNotificationsRecord {
+  enabled: boolean;
+  githubUsers: string[];
+  minSeverity: BugSeverity;
+}
 
 export interface ProjectRecord {
   id: string;
   projectKey: string;
   ownerUserId: string | null;
+  ownerGithubLogin?: string | null;
   displayName: string | null;
   owner: string;
   repo: string;
@@ -19,6 +27,7 @@ export interface ProjectRecord {
   labels: { base: string[]; autoCreate: boolean };
   rateLimit: { windowMs?: number; perIp?: number; perProject?: number };
   turnstile: { enabled: boolean; secretEnv?: string };
+  notifications?: ProjectNotificationsRecord;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -41,6 +50,7 @@ export interface UpsertProjectInput {
   labels?: { base?: string[]; autoCreate?: boolean };
   rateLimit?: { windowMs?: number; perIp?: number; perProject?: number };
   turnstile?: { enabled?: boolean; secretEnv?: string };
+  notifications?: { enabled?: boolean; githubUsers?: string[]; minSeverity?: BugSeverity };
   isActive?: boolean;
 }
 
@@ -59,6 +69,7 @@ export interface UpdateProjectInput {
   labels?: { base?: string[]; autoCreate?: boolean };
   rateLimit?: { windowMs?: number; perIp?: number; perProject?: number };
   turnstile?: { enabled?: boolean; secretEnv?: string };
+  notifications?: { enabled?: boolean; githubUsers?: string[]; minSeverity?: BugSeverity };
   isActive?: boolean;
 }
 
@@ -124,6 +135,10 @@ interface ProjectRow {
   rate_limit_per_project: number | null;
   turnstile_enabled: boolean;
   turnstile_secret_env: string | null;
+  notify_enabled?: boolean | null;
+  notify_github_users?: string[] | null;
+  notify_min_severity?: BugSeverity | null;
+  owner_github_login?: string | null;
   is_active: boolean;
   created_at: Date | string;
   updated_at: Date | string;
@@ -138,6 +153,7 @@ function mapProjectRow(row: ProjectRow): ProjectRecord {
     id: row.id,
     projectKey: row.project_key,
     ownerUserId: row.owner_user_id,
+    ownerGithubLogin: row.owner_github_login ?? null,
     displayName: row.display_name,
     owner: row.github_owner,
     repo: row.github_repo,
@@ -162,6 +178,11 @@ function mapProjectRow(row: ProjectRow): ProjectRecord {
       enabled: row.turnstile_enabled,
       secretEnv: row.turnstile_secret_env ?? undefined,
     },
+    notifications: {
+      enabled: row.notify_enabled ?? true,
+      githubUsers: sanitizeGitHubUsernames(row.notify_github_users ?? []),
+      minSeverity: row.notify_min_severity ?? 'low',
+    },
     isActive: row.is_active,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
@@ -172,6 +193,7 @@ export function recordToProjectConfig(record: ProjectRecord): ProjectConfig {
   return {
     owner: record.owner,
     repo: record.repo,
+    ownerGithubLogin: record.ownerGithubLogin ?? undefined,
     installationId: record.installationId ?? undefined,
     allowedOrigins: record.allowedOrigins,
     requireOrigin: record.requireOrigin,
@@ -183,6 +205,7 @@ export function recordToProjectConfig(record: ProjectRecord): ProjectConfig {
     labels: record.labels,
     rateLimit: record.rateLimit,
     turnstile: record.turnstile,
+    notifications: record.notifications,
   };
 }
 
@@ -235,18 +258,29 @@ export class PostgresConfigStore implements ProjectRepository {
   async listProjects(options?: { ownerUserId?: string }): Promise<ProjectRecord[]> {
     const res = options?.ownerUserId
       ? await this.pool.query<ProjectRow>(
-          'SELECT * FROM bugdrop_projects WHERE owner_user_id = $1 ORDER BY created_at DESC',
+          `SELECT p.*, u.github_login AS owner_github_login
+           FROM bugdrop_projects p
+           LEFT JOIN bugdrop_users u ON u.id = p.owner_user_id
+           WHERE p.owner_user_id = $1
+           ORDER BY p.created_at DESC`,
           [options.ownerUserId],
         )
       : await this.pool.query<ProjectRow>(
-          'SELECT * FROM bugdrop_projects ORDER BY created_at DESC',
+          `SELECT p.*, u.github_login AS owner_github_login
+           FROM bugdrop_projects p
+           LEFT JOIN bugdrop_users u ON u.id = p.owner_user_id
+           ORDER BY p.created_at DESC`,
         );
     return res.rows.map(mapProjectRow);
   }
 
   async getProjectRecord(projectKey: string): Promise<ProjectRecord | null> {
     const res = await this.pool.query<ProjectRow>(
-      'SELECT * FROM bugdrop_projects WHERE project_key = $1 LIMIT 1',
+      `SELECT p.*, u.github_login AS owner_github_login
+       FROM bugdrop_projects p
+       LEFT JOIN bugdrop_users u ON u.id = p.owner_user_id
+       WHERE p.project_key = $1
+       LIMIT 1`,
       [projectKey],
     );
     const row = res.rows[0];
@@ -255,21 +289,28 @@ export class PostgresConfigStore implements ProjectRepository {
 
   async createProject(input: UpsertProjectInput): Promise<ProjectRecord> {
     const res = await this.pool.query<ProjectRow>(
-      `INSERT INTO bugdrop_projects (
-        project_key, owner_user_id, display_name, github_owner, github_repo, installation_id,
-        allowed_origins, require_origin, assets_branch, storage,
-        expose_issue_url, expose_issue_number, title_prefix,
-        labels_base, labels_auto_create,
-        rate_limit_window_ms, rate_limit_per_ip, rate_limit_per_project,
-        turnstile_enabled, turnstile_secret_env, is_active
-      ) VALUES (
-        $1, $2, $3, $4, $5, $6,
-        $7, $8, $9, $10,
-        $11, $12, $13,
-        $14, $15,
-        $16, $17, $18,
-        $19, $20, $21
-      ) RETURNING *`,
+      `WITH inserted AS (
+        INSERT INTO bugdrop_projects (
+          project_key, owner_user_id, display_name, github_owner, github_repo, installation_id,
+          allowed_origins, require_origin, assets_branch, storage,
+          expose_issue_url, expose_issue_number, title_prefix,
+          labels_base, labels_auto_create,
+          rate_limit_window_ms, rate_limit_per_ip, rate_limit_per_project,
+          turnstile_enabled, turnstile_secret_env, is_active,
+          notify_enabled, notify_github_users, notify_min_severity
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6,
+          $7, $8, $9, $10,
+          $11, $12, $13,
+          $14, $15,
+          $16, $17, $18,
+          $19, $20, $21,
+          $22, $23, $24
+        ) RETURNING *
+      )
+      SELECT inserted.*, u.github_login AS owner_github_login
+      FROM inserted
+      LEFT JOIN bugdrop_users u ON u.id = inserted.owner_user_id`,
       [
         input.projectKey,
         input.ownerUserId ?? null,
@@ -292,6 +333,9 @@ export class PostgresConfigStore implements ProjectRepository {
         input.turnstile?.enabled ?? false,
         input.turnstile?.secretEnv ?? null,
         input.isActive ?? true,
+        input.notifications?.enabled ?? true,
+        sanitizeGitHubUsernames(input.notifications?.githubUsers ?? []),
+        input.notifications?.minSeverity ?? 'low',
       ],
     );
     const record = mapProjectRow(res.rows[0]!);
@@ -303,30 +347,44 @@ export class PostgresConfigStore implements ProjectRepository {
     const existing = await this.getProjectRecord(projectKey);
     if (!existing) return null;
 
+    const existingNotifications = existing.notifications ?? {
+      enabled: true,
+      githubUsers: [],
+      minSeverity: 'low' as BugSeverity,
+    };
+
     const res = await this.pool.query<ProjectRow>(
-      `UPDATE bugdrop_projects SET
-        display_name = $2,
-        github_owner = $3,
-        github_repo = $4,
-        installation_id = $5,
-        allowed_origins = $6,
-        require_origin = $7,
-        assets_branch = $8,
-        storage = $9,
-        expose_issue_url = $10,
-        expose_issue_number = $11,
-        title_prefix = $12,
-        labels_base = $13,
-        labels_auto_create = $14,
-        rate_limit_window_ms = $15,
-        rate_limit_per_ip = $16,
-        rate_limit_per_project = $17,
-        turnstile_enabled = $18,
-        turnstile_secret_env = $19,
-        is_active = $20,
-        updated_at = now()
-      WHERE project_key = $1
-      RETURNING *`,
+      `WITH updated AS (
+        UPDATE bugdrop_projects SET
+          display_name = $2,
+          github_owner = $3,
+          github_repo = $4,
+          installation_id = $5,
+          allowed_origins = $6,
+          require_origin = $7,
+          assets_branch = $8,
+          storage = $9,
+          expose_issue_url = $10,
+          expose_issue_number = $11,
+          title_prefix = $12,
+          labels_base = $13,
+          labels_auto_create = $14,
+          rate_limit_window_ms = $15,
+          rate_limit_per_ip = $16,
+          rate_limit_per_project = $17,
+          turnstile_enabled = $18,
+          turnstile_secret_env = $19,
+          is_active = $20,
+          notify_enabled = $21,
+          notify_github_users = $22,
+          notify_min_severity = $23,
+          updated_at = now()
+        WHERE project_key = $1
+        RETURNING *
+      )
+      SELECT updated.*, u.github_login AS owner_github_login
+      FROM updated
+      LEFT JOIN bugdrop_users u ON u.id = updated.owner_user_id`,
       [
         projectKey,
         input.displayName !== undefined ? input.displayName : existing.displayName,
@@ -356,6 +414,11 @@ export class PostgresConfigStore implements ProjectRepository {
           ? input.turnstile.secretEnv
           : (existing.turnstile.secretEnv ?? null),
         input.isActive ?? existing.isActive,
+        input.notifications?.enabled ?? existingNotifications.enabled,
+        input.notifications?.githubUsers !== undefined
+          ? sanitizeGitHubUsernames(input.notifications.githubUsers)
+          : existingNotifications.githubUsers,
+        input.notifications?.minSeverity ?? existingNotifications.minSeverity,
       ],
     );
     const updated = res.rows[0] ? mapProjectRow(res.rows[0]) : null;

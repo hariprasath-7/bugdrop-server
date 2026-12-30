@@ -8,19 +8,13 @@ import type {
 import type { GitHubTokenProvider } from '../github/auth.js';
 import type { GitHubClient } from '../github/client.js';
 import { formatIssueBody, formatIssueTitle } from './markdown.js';
+import {
+  resolveGitHubNotifyRecipients,
+  type CreatedReportEvent,
+  type ReportNotifier,
+} from './notifications.js';
 
-export interface CreatedReportEvent {
-  id: string;
-  projectKey: string;
-  title: string;
-  category: ValidatedReport['category'];
-  severity: ValidatedReport['severity'];
-  issueNumber: number;
-  screenshotCount: number;
-  pageUrl: string;
-  reporterName: string | null;
-  reporterEmail: string | null;
-}
+export type { CreatedReportEvent, ReportNotifier };
 
 export class ReportService {
   constructor(
@@ -29,6 +23,7 @@ export class ReportService {
       github: GitHubClient;
       storageAdapters: Record<string, StorageAdapter>;
       onReportCreated?: (event: CreatedReportEvent) => Promise<void>;
+      notifiers?: ReportNotifier[];
     },
   ) {}
 
@@ -56,8 +51,10 @@ export class ReportService {
       ]),
     );
 
-    // Run screenshot upload and label resolution concurrently to cut submit latency.
-    const [assets, safeLabels] = await Promise.all([
+    const notifyUsers = resolveGitHubNotifyRecipients(report, project);
+
+    // Run screenshot upload, label resolution, and assignee lookup concurrently to cut submit latency.
+    const [assets, safeLabels, assigneeCheck] = await Promise.all([
       report.screenshots.length > 0
         ? adapter.uploadScreenshots({
             reportId,
@@ -73,32 +70,59 @@ export class ReportService {
         autoCreate: project.labels.autoCreate,
         token,
       }),
+      notifyUsers.length > 0
+        ? this.options.github.filterValidAssignees({
+            owner: project.owner,
+            repo: project.repo,
+            candidates: notifyUsers,
+            token,
+          })
+        : Promise.resolve({ valid: [] as string[], invalid: [] as string[], checked: true }),
     ]);
+
+    if (assigneeCheck.invalid.length > 0) {
+      console.warn(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          service: 'bugdrop-server',
+          event: 'issue_assignees_filtered',
+          owner: project.owner,
+          repo: project.repo,
+          invalidAssignees: assigneeCheck.invalid,
+          validAssignees: assigneeCheck.valid,
+        }),
+      );
+    }
 
     const issue = await this.options.github.createIssue({
       owner: project.owner,
       repo: project.repo,
       title: formatIssueTitle(report, project),
-      body: formatIssueBody({ reportId, report, assets }),
+      body: formatIssueBody({ reportId, report, assets, notifyUsers }),
       labels: safeLabels,
+      assignees: assigneeCheck.valid,
       token,
     });
+
+    const event: CreatedReportEvent = {
+      id: reportId,
+      projectKey: report.projectKey,
+      title: report.title,
+      category: report.category,
+      severity: report.severity,
+      issueNumber: issue.number,
+      issueUrl: issue.htmlUrl,
+      notifiedUsers: notifyUsers,
+      screenshotCount: report.screenshots.length,
+      pageUrl: report.environment.url,
+      reporterName: report.reporter?.name ?? null,
+      reporterEmail: report.reporter?.email ?? null,
+    };
 
     // Await report logging safely so serverless runtimes don't drop DB rows after returning 201.
     if (this.options.onReportCreated) {
       try {
-        await this.options.onReportCreated({
-          id: reportId,
-          projectKey: report.projectKey,
-          title: report.title,
-          category: report.category,
-          severity: report.severity,
-          issueNumber: issue.number,
-          screenshotCount: report.screenshots.length,
-          pageUrl: report.environment.url,
-          reporterName: report.reporter?.name ?? null,
-          reporterEmail: report.reporter?.email ?? null,
-        });
+        await this.options.onReportCreated(event);
       } catch (err) {
         console.error(
           JSON.stringify({
@@ -110,6 +134,27 @@ export class ReportService {
           }),
         );
       }
+    }
+
+    // Run optional external notifiers (Slack/Discord/email/webhook) without failing the report.
+    if (this.options.notifiers && this.options.notifiers.length > 0) {
+      const results = await Promise.allSettled(
+        this.options.notifiers.map((notifier) => notifier.notify(event, project)),
+      );
+      results.forEach((res, idx) => {
+        if (res.status === 'rejected') {
+          console.error(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              service: 'bugdrop-server',
+              event: 'notifier_error',
+              notifier: this.options.notifiers![idx]?.name ?? 'unknown',
+              reportId,
+              message: res.reason instanceof Error ? res.reason.message : 'unknown',
+            }),
+          );
+        }
+      });
     }
 
     const response: CreateReportResponse = {

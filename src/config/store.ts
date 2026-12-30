@@ -1,10 +1,21 @@
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import type { BugDropServerConfig, ConfigStore, ProjectConfig } from '../types/index.js';
+import {
+  GITHUB_USERNAME_REGEX,
+  MAX_GITHUB_NOTIFY_RECIPIENTS,
+} from '../services/notifications.js';
+
+const githubUsernameSchema = z
+  .string()
+  .trim()
+  .transform((val) => val.replace(/^@+/, ''))
+  .refine((val) => GITHUB_USERNAME_REGEX.test(val), 'Invalid GitHub username');
 
 const projectConfigSchema = z.object({
   owner: z.string().min(1),
   repo: z.string().min(1),
+  ownerGithubLogin: githubUsernameSchema.optional(),
   installationId: z.number().int().positive().optional(),
   allowedOrigins: z.array(z.string().min(1)).default([]),
   requireOrigin: z.boolean().default(false),
@@ -30,6 +41,13 @@ const projectConfigSchema = z.object({
     .object({
       enabled: z.boolean().default(false),
       secretEnv: z.string().min(1).optional(),
+    })
+    .optional(),
+  notifications: z
+    .object({
+      enabled: z.boolean().default(true),
+      githubUsers: z.array(githubUsernameSchema).max(MAX_GITHUB_NOTIFY_RECIPIENTS).default([]),
+      minSeverity: z.enum(['low', 'medium', 'high', 'critical']).default('low'),
     })
     .optional(),
 });

@@ -2,9 +2,25 @@ import { Hono } from 'hono';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { verifyAdminBearerToken } from '../security/adminAuth.js';
-import type { ProjectRepository } from '../config/postgresStore.js';
+import type { ProjectRecord, ProjectRepository } from '../config/postgresStore.js';
+import type { GitHubTokenProvider } from '../github/auth.js';
+import type { GitHubClient } from '../github/client.js';
+import {
+  GITHUB_USERNAME_REGEX,
+  MAX_GITHUB_NOTIFY_RECIPIENTS,
+  sanitizeGitHubUsernames,
+} from '../services/notifications.js';
 
 const PROJECT_KEY_REGEX = /^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$/;
+
+const githubUsernameSchema = z
+  .string()
+  .trim()
+  .transform((val) => val.replace(/^@+/, ''))
+  .refine(
+    (val) => GITHUB_USERNAME_REGEX.test(val),
+    'GitHub username must be 1-39 chars: letters, numbers, or single hyphens',
+  );
 
 const originSchema = z
   .string()
@@ -54,6 +70,17 @@ const createProjectSchema = z.object({
       secretEnv: z.string().trim().min(1).max(80).optional(),
     })
     .optional(),
+  notifications: z
+    .object({
+      enabled: z.boolean().optional(),
+      githubUsers: z
+        .array(githubUsernameSchema)
+        .max(MAX_GITHUB_NOTIFY_RECIPIENTS)
+        .transform((users) => sanitizeGitHubUsernames(users))
+        .optional(),
+      minSeverity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+    })
+    .optional(),
   isActive: z.boolean().optional(),
 });
 
@@ -79,8 +106,60 @@ function generateProjectKey(repo: string): string {
 export function createAdminRoutes(options: {
   repository: ProjectRepository | null;
   adminApiKey: string | null;
+  github?: GitHubClient;
+  tokenProvider?: GitHubTokenProvider;
 }): Hono {
   const router = new Hono();
+
+  async function checkNotificationAssignees(
+    project: ProjectRecord,
+  ): Promise<{ warnings: string[]; invalidNotifyUsers: string[] }> {
+    if (!options.github || !options.tokenProvider) {
+      return { warnings: [], invalidNotifyUsers: [] };
+    }
+    const notify = project.notifications;
+    if (notify && !notify.enabled) {
+      return { warnings: [], invalidNotifyUsers: [] };
+    }
+    const explicit = sanitizeGitHubUsernames(notify?.githubUsers);
+    const candidates =
+      explicit.length > 0
+        ? explicit
+        : project.ownerGithubLogin
+          ? sanitizeGitHubUsernames([project.ownerGithubLogin])
+          : [];
+    if (candidates.length === 0) {
+      return { warnings: [], invalidNotifyUsers: [] };
+    }
+
+    try {
+      const token = await options.tokenProvider.getInstallationToken({
+        owner: project.owner,
+        repo: project.repo,
+        installationId: project.installationId ?? undefined,
+      });
+      const result = await options.github.filterValidAssignees({
+        owner: project.owner,
+        repo: project.repo,
+        candidates,
+        token,
+        bypassCache: true,
+      });
+      if (!result.checked || result.invalid.length === 0) {
+        return { warnings: [], invalidNotifyUsers: [] };
+      }
+      const handles = result.invalid.map((u) => `@${u}`).join(', ');
+      const verb = result.invalid.length === 1 ? 'is not a collaborator' : 'are not collaborators';
+      return {
+        invalidNotifyUsers: result.invalid,
+        warnings: [
+          `Saved, but ${handles} can't be auto-assigned on ${project.owner}/${project.repo} (${verb} or typo). They'll still be @mentioned in the issue body.`,
+        ],
+      };
+    } catch {
+      return { warnings: [], invalidNotifyUsers: [] };
+    }
+  }
 
   router.use('*', async (c, next) => {
     if (!options.adminApiKey) {
@@ -169,6 +248,12 @@ export function createAdminRoutes(options: {
       allowedOrigins: parsed.data.allowedOrigins?.map((o) => o.replace(/\/+$/, '')),
     });
     if (!updated) return c.json({ error: 'Project not found' }, 404);
+    if (parsed.data.notifications !== undefined) {
+      const { warnings, invalidNotifyUsers } = await checkNotificationAssignees(updated);
+      if (warnings.length > 0) {
+        return c.json({ project: updated, warnings, invalidNotifyUsers });
+      }
+    }
     return c.json({ project: updated });
   });
 
