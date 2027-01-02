@@ -96,7 +96,14 @@ npm run build
 ## Endpoints
 
 - `GET /health` → `{ "status": "ok", "version": "0.1.0", "credentialsConfigured": true, "dbConfigured": true, "adminApiEnabled": true, "configSource": "...", "configValid": true }`
-- `POST /v1/reports` → accepts JSON or `multipart/form-data` (supports optional `consoleErrors`, `networkErrors`, and `breadcrumbs`), returns `201 { id, status: "created", issueNumber?, issueUrl? }`
+- `POST /v1/reports` → accepts JSON or `multipart/form-data` (supports optional `consoleErrors`, `networkErrors`, `breadcrumbs`, and `metadata`), returns `201 { id, status: "created", issueNumber?, issueUrl? }`
+
+### Validation Limits & Screenshot Context
+
+- **Screenshots:** up to **6** per report (`3 MB` max per image, `14 MB` max total request payload; PNG, JPEG, or WebP).
+- **Metadata:** string values are capped at `500` characters, except `metadata.screenshotContext`, which allows up to `4000` characters.
+- **GitHub Issue formatting:** when `metadata.screenshotContext` contains a valid JSON array, each entry is matched by 1-based `index` to render `caption`, `pagePath`, and `capturedAt` directly beneath that screenshot, and `screenshotContext` is omitted from the `Custom Metadata` JSON block. Malformed legacy JSON is ignored gracefully.
+- **Validation errors:** HTTP `400` responses include `{ error, details }` (flattened Zod `fieldErrors`) so the SDK can report which field(s) failed.
 
 `issueUrl` and `issueNumber` are omitted by default so private repository URLs, names, and issue counts are not exposed to anonymous reporters. Set `"exposeIssueUrl": true` and/or `"exposeIssueNumber": true` per project only for internal teams.
 
