@@ -1,9 +1,12 @@
 import { z } from 'zod';
 import type { ScreenshotInput, ValidatedReport } from '../types/index.js';
 
-export const MAX_SCREENSHOTS = 3;
+export const MAX_SCREENSHOTS = 6;
 export const MAX_SCREENSHOT_BYTES = 3 * 1024 * 1024; // 3 MB per image
-export const MAX_TOTAL_REQUEST_BYTES = 10 * 1024 * 1024; // 10 MB total payload
+export const MAX_TOTAL_REQUEST_BYTES = 14 * 1024 * 1024; // 14 MB total payload
+const MAX_TOTAL_REQUEST_MB = MAX_TOTAL_REQUEST_BYTES / (1024 * 1024);
+const MAX_METADATA_VALUE_LENGTH = 500;
+const MAX_SCREENSHOT_CONTEXT_LENGTH = 4000;
 
 const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
@@ -66,7 +69,24 @@ const reporterSchema = z
   });
 
 const metadataSchema = z
-  .record(z.string().max(64), z.union([z.string().max(500), z.number(), z.boolean(), z.null()]))
+  .record(z.string().max(64), z.union([z.string(), z.number(), z.boolean(), z.null()]))
+  .superRefine((obj, ctx) => {
+    for (const [key, value] of Object.entries(obj)) {
+      if (typeof value !== 'string') continue;
+      const limit =
+        key === 'screenshotContext' ? MAX_SCREENSHOT_CONTEXT_LENGTH : MAX_METADATA_VALUE_LENGTH;
+      if (value.length > limit) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.too_big,
+          type: 'string',
+          maximum: limit,
+          inclusive: true,
+          path: [key],
+          message: `String must contain at most ${limit} character(s)`,
+        });
+      }
+    }
+  })
   .optional();
 
 const baseReportSchema = z.object({
@@ -140,7 +160,10 @@ export async function parseReportRequest(request: Request): Promise<ValidatedRep
   if (contentLength) {
     const size = Number.parseInt(contentLength, 10);
     if (Number.isFinite(size) && size > MAX_TOTAL_REQUEST_BYTES) {
-      throw new ValidationError('Request payload exceeds maximum allowed size (10 MB)', 413);
+      throw new ValidationError(
+        `Request payload exceeds maximum allowed size (${MAX_TOTAL_REQUEST_MB} MB)`,
+        413,
+      );
     }
   }
 
@@ -189,7 +212,10 @@ export async function parseReportRequest(request: Request): Promise<ValidatedRep
       }
       totalBytes += entry.size;
       if (totalBytes > MAX_TOTAL_REQUEST_BYTES) {
-        throw new ValidationError('Total upload size exceeds maximum allowed size (10 MB)', 413);
+        throw new ValidationError(
+          `Total upload size exceeds maximum allowed size (${MAX_TOTAL_REQUEST_MB} MB)`,
+          413,
+        );
       }
       const bytes = new Uint8Array(await entry.arrayBuffer());
       const mimeType = entry.type as ScreenshotInput['mimeType'];
@@ -223,7 +249,10 @@ export async function parseReportRequest(request: Request): Promise<ValidatedRep
     const data = decodeDataUrl(shot.dataUrl, shot.mimeType);
     totalBytes += data.byteLength;
     if (totalBytes > MAX_TOTAL_REQUEST_BYTES) {
-      throw new ValidationError('Total screenshot payload exceeds maximum allowed size (10 MB)', 413);
+      throw new ValidationError(
+        `Total screenshot payload exceeds maximum allowed size (${MAX_TOTAL_REQUEST_MB} MB)`,
+        413,
+      );
     }
     return {
       filename: sanitizeFilename(shot.filename, i, shot.mimeType),

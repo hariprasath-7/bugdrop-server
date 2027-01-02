@@ -455,6 +455,156 @@ describe('POST /v1/reports', () => {
     expect(bodyText).toContain('button "Pay now"');
   });
 
+  it('accepts screenshotContext > 500 chars, renders per-screenshot context, and hides it from Custom Metadata', async () => {
+    const { app, calls } = makeTestApp();
+    const pngBase64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
+    const screenshotContext = JSON.stringify([
+      {
+        index: 1,
+        filename: 'page-capture.webp',
+        capturedAt: '2027-01-01T16:35:00.000Z',
+        pagePath: '/learn/90171ebe-0ee3-4350-b364-c1ab73932573',
+        pageUrl:
+          'http://localhost:5173/learn/90171ebe-0ee3-4350-b364-c1ab73932573?topic=1.2&sum=exercise-10&step=1',
+        caption: 'First state before clicking next',
+        stepIndex: 1,
+      },
+      {
+        index: 2,
+        filename: 'page-capture.webp',
+        capturedAt: '2027-01-01T16:35:15.000Z',
+        pagePath: '/learn/90171ebe-0ee3-4350-b364-c1ab73932573',
+        pageUrl:
+          'http://localhost:5173/learn/90171ebe-0ee3-4350-b364-c1ab73932573?topic=1.2&sum=exercise-10&step=2',
+        caption: 'Unexpected state after clicking next',
+        stepIndex: 2,
+      },
+    ]);
+    expect(screenshotContext.length).toBeGreaterThan(500);
+
+    const res = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://app.example.com',
+      },
+      body: JSON.stringify({
+        projectKey: 'demo',
+        title: 'Multi-page capture test',
+        description: 'Ensuring long screenshotContext passes validation and renders cleanly.',
+        environment: sampleEnv,
+        metadata: {
+          screenshotContext,
+          release: '1.2.3',
+        },
+        screenshots: [
+          { filename: 'shot-1.png', mimeType: 'image/png', dataUrl: `data:image/png;base64,${pngBase64}` },
+          { filename: 'shot-2.png', mimeType: 'image/png', dataUrl: `data:image/png;base64,${pngBase64}` },
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    const issueCall = calls.find((c) => c.url.endsWith('/issues'));
+    const bodyText = (issueCall?.body as { body: string }).body;
+    expect(bodyText).toContain('*First state before clicking next*');
+    expect(bodyText).toContain('*Unexpected state after clicking next*');
+    expect(bodyText).toContain('**Page:** `/learn/90171ebe-0ee3-4350-b364-c1ab73932573`');
+    expect(bodyText).toContain('**Captured:** `2027-01-01T16:35:00.000Z`');
+    expect(bodyText).toContain('**Captured:** `2027-01-01T16:35:15.000Z`');
+    expect(bodyText).toContain('Custom Metadata');
+    expect(bodyText).toContain('"release": "1.2.3"');
+    expect(bodyText).not.toContain('"screenshotContext"');
+  });
+
+  it('hides Custom Metadata when screenshotContext is the only key and tolerates malformed JSON', async () => {
+    const { app, calls } = makeTestApp();
+    const res = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://app.example.com',
+      },
+      body: JSON.stringify({
+        projectKey: 'demo',
+        title: 'Malformed context test',
+        description: 'Should not fail when legacy screenshotContext is malformed JSON.',
+        environment: sampleEnv,
+        metadata: {
+          screenshotContext: '{not valid json',
+        },
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    const issueCall = calls.find((c) => c.url.endsWith('/issues'));
+    const bodyText = (issueCall?.body as { body: string }).body;
+    expect(bodyText).not.toContain('Custom Metadata');
+  });
+
+  it('still rejects other metadata strings exceeding 500 chars and enforces MAX_SCREENSHOTS = 6', async () => {
+    const { app } = makeTestApp();
+    const badMetaRes = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://app.example.com',
+      },
+      body: JSON.stringify({
+        projectKey: 'demo',
+        title: 'Oversized metadata',
+        description: 'Should reject generic metadata values longer than 500 chars.',
+        environment: sampleEnv,
+        metadata: {
+          customNote: 'x'.repeat(501),
+        },
+      }),
+    });
+    expect(badMetaRes.status).toBe(400);
+    const badMetaBody = (await badMetaRes.json()) as {
+      error: string;
+      details?: { fieldErrors?: Record<string, string[]> };
+    };
+    expect(badMetaBody.error).toBe('Invalid report payload');
+    expect(badMetaBody.details?.fieldErrors?.metadata).toBeDefined();
+
+    const makeMultipart = (count: number) => {
+      const form = new FormData();
+      form.set(
+        'payload',
+        JSON.stringify({
+          projectKey: 'demo',
+          title: 'Screenshot count test',
+          description: 'Checking six allowed and seven rejected.',
+          environment: sampleEnv,
+        }),
+      );
+      for (let i = 0; i < count; i += 1) {
+        form.append(
+          'screenshots',
+          new File([new Uint8Array([1, 2, 3, 4])], `shot-${i + 1}.png`, { type: 'image/png' }),
+        );
+      }
+      return form;
+    };
+
+    const sixRes = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: { Origin: 'https://app.example.com' },
+      body: makeMultipart(6),
+    });
+    expect(sixRes.status).toBe(201);
+
+    const sevenRes = await app.request('/v1/reports', {
+      method: 'POST',
+      headers: { Origin: 'https://app.example.com' },
+      body: makeMultipart(7),
+    });
+    expect(sevenRes.status).toBe(400);
+    const sevenBody = (await sevenRes.json()) as { error: string };
+    expect(sevenBody.error).toContain('Maximum of 6 screenshots allowed');
+  });
+
   it('does not cache missing projects in PostgresConfigStore', async () => {
     const query = vi
       .fn()

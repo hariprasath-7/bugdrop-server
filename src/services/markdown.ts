@@ -1,7 +1,47 @@
 import type { ProjectConfig, UploadedAsset, ValidatedReport } from '../types/index.js';
 
+interface ParsedScreenshotContext {
+  index: number;
+  pagePath?: string;
+  caption?: string;
+  capturedAt?: string;
+}
+
 function escapeMarkdown(value: string): string {
   return value.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+}
+
+function escapeInlineCode(value: string): string {
+  return escapeMarkdown(value).replaceAll('`', '');
+}
+
+function parseScreenshotContextMap(
+  metadata: ValidatedReport['metadata'],
+): Map<number, ParsedScreenshotContext> {
+  const map = new Map<number, ParsedScreenshotContext>();
+  const raw = metadata?.screenshotContext;
+  if (typeof raw !== 'string') return map;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return map;
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.index !== 'number' || !Number.isInteger(entry.index)) continue;
+      map.set(entry.index, {
+        index: entry.index,
+        pagePath: typeof entry.pagePath === 'string' && entry.pagePath.trim() ? entry.pagePath.trim() : undefined,
+        caption: typeof entry.caption === 'string' && entry.caption.trim() ? entry.caption.trim() : undefined,
+        capturedAt:
+          typeof entry.capturedAt === 'string' && entry.capturedAt.trim()
+            ? entry.capturedAt.trim()
+            : undefined,
+      });
+    }
+  } catch {
+    // Gracefully ignore malformed legacy screenshotContext values.
+  }
+  return map;
 }
 
 export function formatIssueTitle(report: ValidatedReport, project: ProjectConfig): string {
@@ -39,11 +79,32 @@ export function formatIssueBody(params: {
   lines.push('');
 
   if (assets.length > 0) {
+    const shotContextMap = parseScreenshotContextMap(report.metadata);
     lines.push('### Screenshots');
     lines.push('');
-    for (const asset of assets) {
+    for (let idx = 0; idx < assets.length; idx += 1) {
+      const asset = assets[idx]!;
+      const shotCtx = shotContextMap.get(idx + 1);
       lines.push(`#### ${escapeMarkdown(asset.filename)}`);
       lines.push('');
+      if (shotCtx) {
+        if (shotCtx.caption) {
+          lines.push(`*${escapeMarkdown(shotCtx.caption)}*`);
+        }
+        const metaParts: string[] = [];
+        if (shotCtx.pagePath) {
+          metaParts.push(`**Page:** \`${escapeInlineCode(shotCtx.pagePath)}\``);
+        }
+        if (shotCtx.capturedAt) {
+          metaParts.push(`**Captured:** \`${escapeInlineCode(shotCtx.capturedAt)}\``);
+        }
+        if (metaParts.length > 0) {
+          lines.push(metaParts.join(' · '));
+        }
+        if (shotCtx.caption || metaParts.length > 0) {
+          lines.push('');
+        }
+      }
       lines.push(`![${escapeMarkdown(asset.filename)}](${asset.url})`);
       lines.push('');
     }
@@ -82,12 +143,17 @@ export function formatIssueBody(params: {
   lines.push('</details>');
   lines.push('');
 
-  if (report.metadata && Object.keys(report.metadata).length > 0) {
+  const customMetadata = report.metadata
+    ? Object.fromEntries(
+        Object.entries(report.metadata).filter(([key]) => key !== 'screenshotContext'),
+      )
+    : undefined;
+  if (customMetadata && Object.keys(customMetadata).length > 0) {
     lines.push('<details>');
     lines.push('<summary>Custom Metadata</summary>');
     lines.push('');
     lines.push('```json');
-    lines.push(JSON.stringify(report.metadata, null, 2));
+    lines.push(JSON.stringify(customMetadata, null, 2));
     lines.push('```');
     lines.push('');
     lines.push('</details>');
